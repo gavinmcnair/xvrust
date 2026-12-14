@@ -1,7 +1,7 @@
 //! Thumbnails, made on background threads as they are asked for and kept for
 //! the browser and the sidebar.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -18,7 +18,8 @@ pub(crate) type Thumb = Option<Arc<Image>>;
 #[derive(Default)]
 struct State {
     queue: VecDeque<PathBuf>,
-    working: usize,
+    /// Being made now, so not to be queued a second time.
+    working: HashSet<PathBuf>,
     ready: HashMap<PathBuf, Thumb>,
     order: VecDeque<PathBuf>,
     /// Counts finished thumbnails, so the windows know when to redraw.
@@ -58,13 +59,13 @@ fn work(shared: &Shared) {
         if state.ready.contains_key(&path) {
             continue;
         }
-        state.working += 1;
+        state.working.insert(path.clone());
         drop(state);
         // A decoder panic must not leave the count wrong.
         let made = std::panic::catch_unwind(|| xv_core::thumbnail(&path, MAX.0, MAX.1).ok());
         let thumb = made.unwrap_or(None).map(Arc::new);
         state = shared.lock();
-        state.working -= 1;
+        state.working.remove(&path);
         state.made += 1;
         state.ready.insert(path.clone(), thumb);
         state.order.push_back(path);
@@ -95,7 +96,7 @@ impl Thumbs {
         state.queue.clear();
         let missing: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| !state.ready.contains_key(p))
+            .filter(|p| !state.ready.contains_key(p) && !state.working.contains(p))
             .collect();
         if missing.is_empty() {
             return;
@@ -121,7 +122,7 @@ impl Thumbs {
 
     pub(crate) fn busy(&self) -> bool {
         let state = self.shared.lock();
-        !state.queue.is_empty() || state.working > 0
+        !state.queue.is_empty() || !state.working.is_empty()
     }
 
     /// True if thumbnails have finished since the last call.
