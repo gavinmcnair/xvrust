@@ -7,11 +7,13 @@ pub mod ops;
 mod order;
 mod resample;
 mod save;
+mod thumb;
 
 pub use comments::comments;
 pub use io::{load, load_bytes, load_page, read, save, Error, Loaded, SaveFormat, MAX_PIXELS};
 pub use order::{natural_order, supported_extension};
 pub use resample::{resample, Filter, Region};
+pub use thumb::thumbnail;
 
 /// An RGB pixel.
 pub type Rgb = [u8; 3];

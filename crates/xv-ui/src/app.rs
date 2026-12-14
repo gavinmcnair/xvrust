@@ -14,6 +14,7 @@ use crate::controls::Controls;
 use crate::files::Files;
 use crate::loader::{Loader, Outcome};
 use crate::system::Grab;
+use crate::thumbs::Thumbs;
 use crate::tools::{Form, Tool};
 use crate::view::View;
 use crate::widgets::{self, Face};
@@ -181,6 +182,7 @@ pub struct App {
     pub(crate) ui_scale: u32,
     /// Absent in tests and tools, where loading is immediate.
     loader: Option<Loader>,
+    pub(crate) thumbs: Thumbs,
     /// The file being waited for.
     pending: Option<Pending>,
 }
@@ -239,6 +241,7 @@ impl App {
             keep_size: false,
             ui_scale: 1,
             loader: None,
+            thumbs: Thumbs::default(),
             pending: None,
         }
     }
@@ -439,7 +442,7 @@ impl App {
 
     /// Collect background results. Returns true if a redraw is needed.
     pub fn tick(&mut self) -> bool {
-        let found = self.browser.collect();
+        let found = self.thumbs.collect();
         let grabbed = self.run_grab();
         let slid = self.next_slide();
         let loaded = self.collect_load();
@@ -469,10 +472,7 @@ impl App {
 
     /// Whether [`App::tick`] still has work to wait for.
     pub fn busy(&self) -> bool {
-        self.browser.busy()
-            || self.pending.is_some()
-            || self.grab.is_some()
-            || self.slides.is_some()
+        self.thumbs.busy() || self.pending.is_some() || self.grab.is_some() || self.slides.is_some()
     }
 
     pub fn render(&mut self, window: Window, w: u32, h: u32) -> Canvas {

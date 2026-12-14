@@ -1,6 +1,6 @@
 //! A pixel buffer with the handful of X11 drawing primitives xv's look is made of.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use xv_core::{Image, Rgb};
 
@@ -110,6 +110,17 @@ pub struct Canvas {
     h: i32,
     buf: Vec<u32>,
     clip: Area,
+    sharp: Vec<Sharp>,
+}
+
+/// A picture to draw after the interface has been enlarged, so that it keeps
+/// its full detail. Positions are in interface pixels.
+pub struct Sharp {
+    pub centre: (i32, i32),
+    /// The box it must fit in.
+    pub space: (i32, i32),
+    pub clip: Area,
+    pub image: Arc<Image>,
 }
 
 impl Canvas {
@@ -120,6 +131,62 @@ impl Canvas {
             h,
             buf: vec![BG; (w * h) as usize],
             clip: Area::new(0, 0, w, h),
+            sharp: Vec::new(),
+        }
+    }
+
+    /// Show `image` centred at `centre`, within `space`, at full resolution.
+    pub fn sharp(&mut self, centre: (i32, i32), space: (i32, i32), image: Arc<Image>) {
+        self.sharp.push(Sharp {
+            centre,
+            space,
+            clip: self.clip,
+            image,
+        });
+    }
+
+    /// The finished window contents at `k` device pixels per interface pixel:
+    /// `out` is `width` pixels per row.
+    pub fn present(&self, k: u32, width: usize, out: &mut [u32]) {
+        let k = k.max(1) as usize;
+        let (cw, ch) = (self.w as usize, self.h as usize);
+        for (y, row) in out.chunks_mut(width.max(1)).enumerate() {
+            let source = &self.buf[(y / k).min(ch - 1) * cw..][..cw];
+            for (x, p) in row.iter_mut().enumerate() {
+                *p = source[(x / k).min(cw - 1)];
+            }
+        }
+        for s in &self.sharp {
+            self.blit_sharp(s, k as i64, width, out);
+        }
+    }
+
+    fn blit_sharp(&self, s: &Sharp, k: i64, width: usize, out: &mut [u32]) {
+        let (iw, ih) = (i64::from(s.image.width()), i64::from(s.image.height()));
+        let (bw, bh) = (i64::from(s.space.0) * k, i64::from(s.space.1) * k);
+        // Shrink to the box, but never enlarge past one pixel per pixel.
+        let (w, h) = if iw <= bw && ih <= bh {
+            (iw, ih)
+        } else if iw * bh > ih * bw {
+            (bw, (ih * bw / iw).max(1))
+        } else {
+            ((iw * bh / ih).max(1), bh)
+        };
+        let left = i64::from(s.centre.0) * k - w / 2;
+        let top = i64::from(s.centre.1) * k - h / 2;
+        let rows = (out.len() / width.max(1)) as i64;
+        let x0 = left.max(i64::from(s.clip.x) * k).max(0);
+        let x1 = (left + w)
+            .min(i64::from(s.clip.x + s.clip.w) * k)
+            .min(width as i64);
+        let y0 = top.max(i64::from(s.clip.y) * k).max(0);
+        let y1 = (top + h).min(i64::from(s.clip.y + s.clip.h) * k).min(rows);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let [r, g, b] = s.image.get((x - left) * iw / w, (y - top) * ih / h);
+                out[y as usize * width + x as usize] =
+                    u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+            }
         }
     }
 
@@ -273,9 +340,13 @@ impl Canvas {
     }
 
     /// The canvas as an image, for screenshots and tests.
+    /// The window as it would appear at one device pixel per interface pixel.
     pub fn to_image(&self) -> Image {
+        let w = self.w as usize;
+        let mut out = vec![0; w * self.h as usize];
+        self.present(1, w, &mut out);
         Image::from_fn(self.w as u32, self.h as u32, |x, y| {
-            let p = self.buf[(y as i32 * self.w + x as i32) as usize];
+            let p = out[y as usize * w + x as usize];
             [(p >> 16) as u8, (p >> 8) as u8, p as u8]
         })
     }

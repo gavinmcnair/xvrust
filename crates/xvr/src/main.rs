@@ -311,13 +311,7 @@ impl Shell {
         let failed = |e| anyhow::anyhow!("drawing failed: {e}");
         s.surface.resize(pw, ph).map_err(failed)?;
         let mut buffer = s.surface.buffer_mut().map_err(failed)?;
-        let (cw, k) = (canvas.width() as usize, k as usize);
-        for (y, row) in buffer.chunks_exact_mut(pw.get() as usize).enumerate() {
-            let source = &canvas.pixels()[y / k * cw..][..cw];
-            for (x, out) in row.iter_mut().enumerate() {
-                *out = source[x / k];
-            }
-        }
+        canvas.present(k, pw.get() as usize, &mut buffer);
         s.window.pre_present_notify();
         buffer.present().map_err(failed)
     }

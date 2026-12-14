@@ -1,10 +1,6 @@
 //! The visual schnauzer: a grid of thumbnails for one directory.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
-
-use xv_core::{ops, Image};
 
 use crate::app::{file_name, App};
 use crate::art;
@@ -17,15 +13,10 @@ const CELL_W: i32 = 100;
 const CELL_H: i32 = 88;
 const BAR: i32 = 34;
 
-type Thumb = (PathBuf, Option<Image>);
-
 #[derive(Default)]
 pub(crate) struct Browser {
     dir: PathBuf,
     entries: Vec<Entry>,
-    /// `None` marks a file that could not be decoded.
-    thumbs: HashMap<PathBuf, Option<Image>>,
-    pending: Option<Receiver<Thumb>>,
     selected: Option<usize>,
     scroll: usize,
     size: (i32, i32),
@@ -33,30 +24,6 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    pub(crate) fn busy(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub(crate) fn collect(&mut self) -> bool {
-        let Some(rx) = &self.pending else {
-            return false;
-        };
-        let mut any = false;
-        loop {
-            match rx.try_recv() {
-                Ok((path, thumb)) => {
-                    self.thumbs.insert(path, thumb);
-                    any = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => return any,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    return true;
-                }
-            }
-        }
-    }
-
     fn columns(&self) -> usize {
         ((self.size.0.max(340) - 4) / CELL_W).max(1) as usize
     }
@@ -76,44 +43,34 @@ impl Browser {
         std::array::from_fn(|i| Area::new(8 + 88 * i as i32, y, 80, 24))
     }
 
-    /// Read `dir` and decode its thumbnails on a background thread.
+    /// The files on screen, then those just below and above.
+    fn wanted(&self) -> Vec<PathBuf> {
+        let cols = self.columns();
+        let page = (self.rows_shown() + 1) * cols;
+        let first = self.scroll * cols;
+        let after = first..(first + 3 * page).min(self.entries.len());
+        let before = first.saturating_sub(page)..first.min(self.entries.len());
+        after
+            .chain(before)
+            .filter_map(|n| self.entries.get(n))
+            .filter(|e| !e.is_dir)
+            .map(|e| self.dir.join(&e.name))
+            .collect()
+    }
+
     fn enter(&mut self, dir: PathBuf) -> std::io::Result<()> {
         self.entries = read_dir(&dir)?;
+        self.entries.sort_by(|a, b| {
+            let parent = |e: &Entry| e.name != "..";
+            (parent(a), !a.is_dir)
+                .cmp(&(parent(b), !b.is_dir))
+                .then_with(|| xv_core::natural_order(&a.name, &b.name))
+        });
         self.dir = dir;
         self.selected = None;
         self.scroll = 0;
-        self.thumbs.clear();
-        let paths: Vec<PathBuf> = self
-            .entries
-            .iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| self.dir.join(&e.name))
-            .collect();
-        let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
-        std::thread::spawn(move || {
-            for path in paths {
-                let thumb = xv_core::load(&path).ok().map(|l| thumbnail(&l.image));
-                // The receiver is dropped when we move to another directory.
-                if tx.send((path, thumb)).is_err() {
-                    break;
-                }
-            }
-        });
         Ok(())
     }
-}
-
-fn thumbnail(img: &Image) -> Image {
-    let (w, h) = (u64::from(img.width()), u64::from(img.height()));
-    let (tw, th) = if w <= 80 && h <= 60 {
-        (w, h)
-    } else if w * 60 > h * 80 {
-        (80, h * 80 / w)
-    } else {
-        (w * 60 / h, 60)
-    };
-    ops::scale_smooth(img, tw.max(1) as u32, th.max(1) as u32)
 }
 
 impl App {
@@ -128,10 +85,17 @@ impl App {
         self.show(Window::Browser);
     }
 
+    /// Ask for the thumbnails now in view.
+    fn want_thumbnails(&mut self) {
+        let wanted = self.browser.wanted();
+        self.thumbs.want(wanted);
+    }
+
     fn browse(&mut self, dir: PathBuf) {
         if let Err(e) = self.browser.enter(dir.clone()) {
             self.say(format!("Can't read {}: {e}", dir.display()));
         }
+        self.want_thumbnails();
     }
 
     fn activate(&mut self, n: usize) {
@@ -152,7 +116,9 @@ impl App {
 
     pub(crate) fn draw_browser(&mut self, c: &mut Canvas) {
         self.browser.size = (c.width(), c.height());
+        self.want_thumbnails();
         let b = &self.browser;
+        let thumbs = &self.thumbs;
         let cols = b.columns();
         let bottom = c.height() - BAR;
         c.clipped(Area::new(0, 0, c.width(), bottom), |c| {
@@ -167,12 +133,9 @@ impl App {
                     c.fill(x, y, CELL_W - 4, CELL_H - 4, LO);
                 }
                 let (cx, cy) = (x + 48, y + 32);
-                match b.thumbs.get(&b.dir.join(&e.name)) {
-                    Some(Some(t)) => {
-                        let (w, h) = (t.width() as i32, t.height() as i32);
-                        c.rect(cx - w / 2 - 1, cy - h / 2 - 1, w + 1, h + 1, FG);
-                        c.image(cx - w / 2, cy - h / 2, t);
-                    }
+                let thumb = (!e.is_dir).then(|| thumbs.get(&b.dir.join(&e.name)));
+                match thumb.flatten() {
+                    Some(Some(t)) => c.sharp((cx, cy), (CELL_W - 10, 62), t),
                     other => {
                         c.rect(cx - 24, cy - 20, 48, 40, FG);
                         c.bevel(cx - 23, cy - 19, 46, 38, 2, true);
@@ -223,7 +186,11 @@ impl App {
                                 self.browse(p.to_path_buf());
                             }
                         }
-                        1 => self.browse(self.browser.dir.clone()),
+                        1 => {
+                            let shown = self.browser.wanted();
+                            self.thumbs.forget(&shown);
+                            self.browse(self.browser.dir.clone());
+                        }
                         _ => self.hide(Window::Browser),
                     }
                     return true;

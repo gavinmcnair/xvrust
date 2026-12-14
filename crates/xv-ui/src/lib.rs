@@ -11,6 +11,7 @@ mod info;
 mod loader;
 mod original_art;
 mod system;
+mod thumbs;
 mod tools;
 mod view;
 mod widgets;
