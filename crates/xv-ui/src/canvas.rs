@@ -104,6 +104,21 @@ impl Area {
     }
 }
 
+/// Marks a pixel through which the picture [`Layer`] shows.
+pub const HOLE: u32 = 0xff00_0000;
+
+/// A picture left for the GPU to scale into the holes of a canvas. The whole
+/// picture would cover `x, y, w, h`, in canvas pixels.
+pub struct Layer {
+    pub image: Arc<Image>,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    /// Show the pixels themselves rather than smoothing between them.
+    pub nearest: bool,
+}
+
 /// A `0x00RRGGBB` pixel buffer.
 pub struct Canvas {
     w: i32,
@@ -111,6 +126,7 @@ pub struct Canvas {
     buf: Vec<u32>,
     clip: Area,
     sharp: Vec<Sharp>,
+    layer: Option<Layer>,
 }
 
 /// A picture to draw after the interface has been enlarged, so that it keeps
@@ -132,6 +148,7 @@ impl Canvas {
             buf: vec![BG; (w * h) as usize],
             clip: Area::new(0, 0, w, h),
             sharp: Vec::new(),
+            layer: None,
         }
     }
 
@@ -197,6 +214,14 @@ impl Canvas {
                     u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
             }
         }
+    }
+
+    pub(crate) fn set_layer(&mut self, layer: Layer) {
+        self.layer = Some(layer);
+    }
+
+    pub fn layer(&self) -> Option<&Layer> {
+        self.layer.as_ref()
     }
 
     pub fn width(&self) -> i32 {

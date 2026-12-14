@@ -70,6 +70,7 @@ impl App {
                 rows.push((label, value.clone()));
             }
         }
+        rows.push(("Drawn by:", self.renderer.clone()));
 
         let h = c.height();
         for y in [72, h - 42, h - 22] {

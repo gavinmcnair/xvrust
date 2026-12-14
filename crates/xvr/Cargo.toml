@@ -15,3 +15,6 @@ xv-ui = { version = "0.1.0", path = "../xv-ui" }
 # never silently run under XWayland.
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
+pollster = "1.0.3"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "gles"] }
+bytemuck = "1.25.2"

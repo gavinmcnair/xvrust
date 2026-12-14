@@ -3,12 +3,13 @@
 //! It owns the windows, turns compositor events into UI events and copies the
 //! UI's pixel buffers to the screen. All behaviour lives in `xv-ui`.
 
+mod gpu;
 mod guard;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -45,6 +46,10 @@ struct Args {
     /// Pixel size of the interface, 1 to 4. The default follows the display.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
     scale: Option<u32>,
+
+    /// Draw with the CPU even if there is a GPU.
+    #[arg(long)]
+    no_gpu: bool,
 }
 
 fn expand(args: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -81,9 +86,15 @@ fn app_id(which: Window) -> &'static str {
     }
 }
 
+/// How a window's pixels reach the screen.
+enum Painter {
+    Cpu(softbuffer::Surface<OwnedDisplayHandle, Arc<WinitWindow>>),
+    Gpu(gpu::Screen),
+}
+
 struct Surface {
-    window: Rc<WinitWindow>,
-    surface: softbuffer::Surface<OwnedDisplayHandle, Rc<WinitWindow>>,
+    window: Arc<WinitWindow>,
+    painter: Painter,
     title: String,
     pointer: (i32, i32),
     wheel: f64,
@@ -96,6 +107,11 @@ struct Shell {
     app: App,
     context: softbuffer::Context<OwnedDisplayHandle>,
     surfaces: HashMap<Window, Surface>,
+    display: OwnedDisplayHandle,
+    /// Draws the image window, when there is one to use.
+    gpu: Option<gpu::Gpu>,
+    /// Not wanted, or it failed.
+    no_gpu: bool,
     modifiers: ModifiersState,
     started: bool,
     /// The `--scale` option.
@@ -188,7 +204,24 @@ impl Shell {
         self.app.handle(Window::Image, Event::Resize { w, h });
     }
 
-    fn create(&self, el: &ActiveEventLoop, which: Window) -> Result<Surface> {
+    /// A GPU surface for the image window, if the GPU is to be used.
+    fn gpu_screen(&mut self, window: &Arc<WinitWindow>) -> Option<gpu::Screen> {
+        if self.no_gpu {
+            return None;
+        }
+        if let Some(gpu) = &self.gpu {
+            return gpu.screen(window);
+        }
+        let Some((gpu, screen)) = gpu::Gpu::new(self.display.clone(), window) else {
+            self.no_gpu = true;
+            return None;
+        };
+        self.app.use_gpu(Some((gpu.largest_texture(), gpu.name())));
+        self.gpu = Some(gpu);
+        Some(screen)
+    }
+
+    fn create(&mut self, el: &ActiveEventLoop, which: Window) -> Result<Surface> {
         let (_, (min_w, min_h)) = self.app.geometry(which);
         // A first guess; corrected below once the window knows its scale.
         let guess = el
@@ -204,14 +237,22 @@ impl Shell {
             // logical units, low enough for any scale. Too high a minimum makes
             // the compositor override the size asked for.
             .with_min_inner_size(LogicalSize::new(min_w * 3 / 4, min_h * 3 / 4));
-        let window = Rc::new(el.create_window(attributes)?);
+        let window = Arc::new(el.create_window(attributes)?);
         let scale = window.scale_factor();
         let _ = window.request_inner_size(self.wanted_size(which, scale));
-        let surface = softbuffer::Surface::new(&self.context, window.clone())
-            .map_err(|e| anyhow::anyhow!("cannot create a surface: {e}"))?;
+        let screen = (which == Window::Image)
+            .then(|| self.gpu_screen(&window))
+            .flatten();
+        let painter = match screen {
+            Some(screen) => Painter::Gpu(screen),
+            None => Painter::Cpu(
+                softbuffer::Surface::new(&self.context, window.clone())
+                    .map_err(|e| anyhow::anyhow!("cannot create a surface: {e}"))?,
+            ),
+        };
         Ok(Surface {
             window,
-            surface,
+            painter,
             title,
             pointer: (0, 0),
             wheel: 0.0,
@@ -306,12 +347,43 @@ impl Shell {
         let Some(s) = self.surfaces.get_mut(&which) else {
             return Ok(());
         };
-        let failed = |e| anyhow::anyhow!("drawing failed: {e}");
-        s.surface.resize(pw, ph).map_err(failed)?;
-        let mut buffer = s.surface.buffer_mut().map_err(failed)?;
-        canvas.present(k, pw.get() as usize, &mut buffer);
-        s.window.pre_present_notify();
-        buffer.present().map_err(failed)
+        let window = s.window.clone();
+        match &mut s.painter {
+            Painter::Cpu(surface) => {
+                let failed = |e| anyhow::anyhow!("drawing failed: {e}");
+                surface.resize(pw, ph).map_err(failed)?;
+                let mut buffer = surface.buffer_mut().map_err(failed)?;
+                canvas.present(k, pw.get() as usize, &mut buffer);
+                window.pre_present_notify();
+                buffer.present().map_err(failed)?;
+            }
+            Painter::Gpu(screen) => {
+                let Some(gpu) = &mut self.gpu else {
+                    return Ok(());
+                };
+                let (w, h) = (pw.get(), ph.get());
+                let mut overlay = vec![0; w as usize * h as usize];
+                canvas.present(k, w as usize, &mut overlay);
+                let drawn = gpu.draw(screen, (w, h), &overlay, canvas.layer(), || {
+                    window.pre_present_notify();
+                });
+                match drawn {
+                    Ok(true) => {}
+                    Ok(false) => window.request_redraw(),
+                    Err(()) => self.drop_gpu(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Carry on with the CPU. The window is made again, as a GPU surface
+    /// cannot be handed back.
+    fn drop_gpu(&mut self) {
+        self.no_gpu = true;
+        self.surfaces.remove(&Window::Image);
+        self.gpu = None;
+        self.app.use_gpu(None);
     }
 
     fn translate(&mut self, which: Window, event: WindowEvent) -> Option<Event> {
@@ -456,6 +528,8 @@ impl ApplicationHandler for Shell {
                 if let Err(e) = self.redraw(which) {
                     self.error = Some(e);
                     el.exit();
+                } else if !self.surfaces.contains_key(&which) {
+                    self.sync(el);
                 }
             }
             WindowEvent::ScaleFactorChanged {
@@ -531,6 +605,9 @@ fn main() -> Result<()> {
         app,
         context,
         surfaces: HashMap::new(),
+        display: event_loop.owned_display_handle(),
+        gpu: None,
+        no_gpu: args.no_gpu,
         modifiers: ModifiersState::empty(),
         started: false,
         scale: args.scale,

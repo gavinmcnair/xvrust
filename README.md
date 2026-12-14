@@ -63,6 +63,16 @@ Slideshow: `xvr --wait 5 [--wrap] [--random] DIR`.
 Pictures with an embedded colour profile (most phone photos) are converted to
 sRGB. CMYK profiles are not yet applied.
 
+## Graphics
+
+A GPU, where there is one, scales, zooms and pans the picture through Vulkan.
+Nothing needs one: without a real GPU, after any GPU error, or with `--no-gpu`,
+the CPU draws. The Info window (`i`) says which is in use. The colour editor and
+dithered view are always drawn by the CPU.
+
+Tested on Intel Iris Pro (Haswell). NVIDIA and Apple Silicon (under Asahi Linux)
+use the same code but have not been tried.
+
 ## Formats
 
 **Read, inside the program:**

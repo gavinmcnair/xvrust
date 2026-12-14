@@ -244,6 +244,9 @@ pub struct App {
     /// Absent in tests and tools, where loading is immediate.
     loader: Option<Loader>,
     player: Option<Player>,
+    /// The largest picture the shell's GPU takes, if it is drawing.
+    pub(crate) gpu: Option<u32>,
+    pub(crate) renderer: String,
     pub(crate) thumbs: Thumbs,
     pub(crate) sidebar: Sidebar,
     /// The file list is one folder, gathered for browsing.
@@ -309,6 +312,8 @@ impl App {
             ui_scale: 1,
             loader: None,
             player: None,
+            gpu: None,
+            renderer: "CPU".into(),
             thumbs: Thumbs::default(),
             sidebar: Sidebar::default(),
             folder_list: false,
@@ -492,7 +497,7 @@ impl App {
             Window::Image => (STARTUP_SIZE, (1, 1)),
             Window::Controls => ((440, 348), (440, 332)),
             Window::Files => ((350, 400), (330, 300)),
-            Window::Info => ((500, 360), (500, 360)),
+            Window::Info => ((500, 384), (500, 384)),
             Window::Browser => ((640, 480), (340, 240)),
             Window::Tool => ((480, 380), (360, 300)),
         }
@@ -640,6 +645,14 @@ impl App {
     /// Replace how files are removed, so tests need not fill the real trash.
     pub fn set_remover(&mut self, remove: fn(&Path) -> Result<(), String>) {
         self.remove = remove;
+    }
+
+    /// Leave scaling the picture to a GPU that takes textures up to the given
+    /// size, described by `name`; `None` draws with the CPU.
+    pub fn use_gpu(&mut self, gpu: Option<(u32, String)>) {
+        let (largest, name) = gpu.map_or((None, "CPU".into()), |(l, n)| (Some(l), n));
+        self.gpu = largest;
+        self.renderer = name;
     }
 
     /// Decode on background threads and read neighbouring files ahead.

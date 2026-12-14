@@ -2,10 +2,12 @@
 
 use std::sync::LazyLock;
 
+use std::sync::Arc;
+
 use xv_core::{ops, resample, Filter, Image, Rect, Region};
 
 use crate::app::{App, Cmd, Display, Place};
-use crate::canvas::{Area, Canvas, BG, FG, FONT, LO, MONO, WHITE};
+use crate::canvas::{Area, Canvas, Layer, BG, FG, FONT, HOLE, LO, MONO, WHITE};
 use crate::files::Clicks;
 use crate::original_art;
 use crate::{Button, Event, Key};
@@ -36,7 +38,7 @@ pub(crate) struct View {
     clicks: Clicks,
     cache: Option<(Rendered, Image)>,
     /// The 8-bit version of the picture, which is slow to make.
-    reduced: Option<(u64, Image)>,
+    reduced: Option<(u64, Arc<Image>)>,
     /// Where the current popup's buttons were last drawn.
     pub popup_buttons: Vec<Area>,
 }
@@ -115,9 +117,15 @@ impl App {
         let right = (at.x + at.w).min(i64::from(w));
         let bottom = (at.y + at.h).min(i64::from(h));
         if right > left && bottom > top {
-            self.render_view(at, (left, top), (right - left, bottom - top));
-            if let Some((_, img)) = &self.view.cache {
-                c.image(left as i32, top as i32, img);
+            let size = (right - left, bottom - top);
+            if let Some(layer) = self.gpu_layer(at) {
+                c.fill(left as i32, top as i32, size.0 as i32, size.1 as i32, HOLE);
+                c.set_layer(layer);
+            } else {
+                self.render_view(at, (left, top), size);
+                if let Some((_, img)) = &self.view.cache {
+                    c.image(left as i32, top as i32, img);
+                }
             }
         }
         self.draw_selection(c, at);
@@ -131,20 +139,50 @@ impl App {
         }
     }
 
+    /// The picture the screen shows: XV's 8-bit mode reduces its colours.
+    fn source(&mut self) -> Option<Arc<Image>> {
+        let p = self.picture.as_ref()?;
+        if !self.mode8 {
+            return Some(p.image.clone());
+        }
+        if self.view.reduced.as_ref().map(|r| r.0) != Some(self.generation) {
+            let reduced = Arc::new(ops::quantize_256(&p.image));
+            self.view.reduced = Some((self.generation, reduced));
+        }
+        self.view.reduced.as_ref().map(|r| r.1.clone())
+    }
+
+    /// Whether pixels should be shown as blocks at this scale.
+    fn blocky(&self, source: &Image, at: Place) -> bool {
+        // Far enough in, show the pixels themselves.
+        self.display != Display::Smooth || f64::from(source.width()) / (at.w as f64) < 0.26
+    }
+
+    /// What to hand the GPU, if it can draw this view. Colour editing and
+    /// dithering stay on the CPU.
+    fn gpu_layer(&mut self, at: Place) -> Option<Layer> {
+        let largest = self.gpu?;
+        if self.display == Display::Dithered || self.adjust != Default::default() {
+            return None;
+        }
+        let image = self.source()?;
+        (image.width() <= largest && image.height() <= largest).then(|| Layer {
+            nearest: self.blocky(&image, at),
+            image,
+            x: at.x,
+            y: at.y,
+            w: at.w,
+            h: at.h,
+        })
+    }
+
     /// Fill the cache with the visible part of the picture.
     fn render_view(&mut self, at: Place, from: (i64, i64), size: (i64, i64)) {
-        let Some(p) = &self.picture else { return };
         let key = (self.generation, at, size);
         if self.view.cache.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        if self.mode8 && self.view.reduced.as_ref().map(|r| r.0) != Some(self.generation) {
-            self.view.reduced = Some((self.generation, ops::quantize_256(&p.image)));
-        }
-        let source = match &self.view.reduced {
-            Some((_, img)) if self.mode8 => img,
-            _ => &p.image,
-        };
+        let Some(source) = self.source() else { return };
         let (iw, ih) = (f64::from(source.width()), f64::from(source.height()));
         let (sx, sy) = (iw / at.w as f64, ih / at.h as f64);
         let region = Region {
@@ -153,13 +191,12 @@ impl App {
             w: size.0 as f64 * sx,
             h: size.1 as f64 * sy,
         };
-        // Far enough in, show the pixels themselves.
-        let filter = if self.display != Display::Smooth || sx < 0.26 {
+        let filter = if self.blocky(&source, at) {
             Filter::Nearest
         } else {
             Filter::Smooth
         };
-        let shown = resample(source, region, size.0 as u32, size.1 as u32, filter);
+        let shown = resample(&source, region, size.0 as u32, size.1 as u32, filter);
         // After scaling, so dragging a slider stays quick on big pictures.
         let shown = ops::adjust(&shown, self.adjust);
         let shown = if self.display == Display::Dithered {
