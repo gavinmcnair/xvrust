@@ -10,6 +10,7 @@ mod files;
 mod info;
 mod loader;
 mod original_art;
+mod player;
 mod sidebar;
 mod system;
 mod thumbs;

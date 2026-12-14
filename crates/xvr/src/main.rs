@@ -263,7 +263,8 @@ impl Shell {
                 }
             }
         }
-        if let Some((w, h)) = self.app.take_resize() {
+        let resized = self.app.take_resize();
+        if let Some((w, h)) = resized {
             self.resize_image(PhysicalSize::new(w, h));
         }
         if let Some(s) = self.surfaces.get_mut(&Window::Image) {
@@ -283,6 +284,14 @@ impl Shell {
                 s.title = title;
             }
             s.window.request_redraw();
+        }
+        // A requested redraw waits for the desktop to ask for a frame, which
+        // it may not do until the window has its new size. Draw at once.
+        if resized.is_some() {
+            if let Err(e) = self.redraw(Window::Image) {
+                self.error = Some(e);
+                el.exit();
+            }
         }
     }
 

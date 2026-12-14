@@ -43,7 +43,7 @@ window at its own size (shrunk to suit the screen); `w` keeps the window fixed.
 | `f`, double-click | full screen |
 | left drag | select a rectangle (crop, copy, clear, rotate, algorithms) |
 | middle-click | pixel value |
-| PageUp, PageDown | pages of a PDF or TIFF, frames of a GIF |
+| PageUp, PageDown | pages of a PDF or TIFF, frames of an animation (which otherwise plays) |
 | `c` `u` `C` | crop, uncrop, autocrop |
 | Ctrl-`z`, Ctrl-`y` | undo, redo |
 | Ctrl-Delete | move the file to the trash |

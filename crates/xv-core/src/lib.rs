@@ -1,5 +1,6 @@
 //! Image model, file I/O and pixel operations for xvrust. No UI code lives here.
 
+mod animate;
 mod colour;
 mod comments;
 mod formats;
@@ -10,6 +11,7 @@ mod resample;
 mod save;
 mod thumb;
 
+pub use animate::{animation, AnimationFrame};
 pub use comments::comments;
 pub use io::{load, load_bytes, load_page, read, save, Error, Loaded, SaveFormat, MAX_PIXELS};
 pub use order::{natural_order, supported_extension};

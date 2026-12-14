@@ -13,6 +13,7 @@ use crate::canvas::{Canvas, BG, FG, FONT};
 use crate::controls::Controls;
 use crate::files::Files;
 use crate::loader::{Loader, Outcome};
+use crate::player::Player;
 use crate::sidebar::Sidebar;
 use crate::system::Grab;
 use crate::thumbs::Thumbs;
@@ -240,6 +241,7 @@ pub struct App {
     pub(crate) ui_scale: u32,
     /// Absent in tests and tools, where loading is immediate.
     loader: Option<Loader>,
+    player: Option<Player>,
     pub(crate) thumbs: Thumbs,
     pub(crate) sidebar: Sidebar,
     /// The file list is one folder, gathered for browsing.
@@ -304,6 +306,7 @@ impl App {
             keep_size: false,
             ui_scale: 1,
             loader: None,
+            player: None,
             thumbs: Thumbs::default(),
             sidebar: Sidebar::default(),
             folder_list: false,
@@ -499,7 +502,7 @@ impl App {
                 (Some(i), p) => {
                     let name = file_name(&self.files[i]);
                     match p.as_ref().map(|p| &p.meta) {
-                        Some(m) if m.pages > 1 => {
+                        Some(m) if m.pages > 1 && !self.animating() => {
                             format!("xv {name} (page {} of {})", m.page + 1, m.pages)
                         }
                         _ => format!("xv {name}"),
@@ -523,7 +526,23 @@ impl App {
         let grabbed = self.run_grab();
         let slid = self.next_slide();
         let loaded = self.collect_load();
-        found || grabbed || slid || loaded
+        let moved = self.next_frame();
+        found || grabbed || slid || loaded || moved
+    }
+
+    fn next_frame(&mut self) -> bool {
+        let (Some(player), Some(picture)) = (self.player.take(), &mut self.picture) else {
+            return false;
+        };
+        let (player, frame) = player.tick(&mut picture.image);
+        self.player = player;
+        match frame {
+            Some(n) => {
+                picture.meta.page = n as u32;
+                true
+            }
+            None => false,
+        }
     }
 
     fn next_slide(&mut self) -> bool {
@@ -549,7 +568,11 @@ impl App {
 
     /// Whether [`App::tick`] still has work to wait for.
     pub fn busy(&self) -> bool {
-        self.thumbs.busy() || self.pending.is_some() || self.grab.is_some() || self.slides.is_some()
+        self.thumbs.busy()
+            || self.pending.is_some()
+            || self.grab.is_some()
+            || self.slides.is_some()
+            || self.player.is_some()
     }
 
     pub fn render(&mut self, window: Window, w: u32, h: u32) -> Canvas {
@@ -686,11 +709,17 @@ impl App {
         };
         self.current = Some(i);
         self.controls.reveal(i);
+        // Replaced below if this one moves too.
+        self.player = None;
         if !self.lock_mode {
             self.mode8 = false;
             self.adjust = Adjust::default();
         }
         self.present(&loaded);
+        if matches!(loaded.format, "GIF" | "PNG" | "WebP") {
+            let path = self.files[i].clone();
+            self.player = Some(Player::open(path, loaded.image.clone()));
+        }
         true
     }
 
@@ -769,7 +798,14 @@ impl App {
         });
     }
 
+    /// Whether an animation is on screen and moving.
+    pub fn animating(&self) -> bool {
+        matches!(self.player, Some(Player::Playing { .. }))
+    }
+
     fn turn_page(&mut self, by: i64) {
+        // Stepping through frames by hand stops the animation.
+        self.player = None;
         let Some((i, p)) = self.current.zip(self.picture.as_ref()) else {
             return;
         };
@@ -875,6 +911,12 @@ impl App {
         self.resize = Some(self.view_size);
     }
 
+    /// A Wayland window grows rightwards and down from where it is and cannot
+    /// move itself, so growth nobody asked for is kept well inside the screen.
+    pub(crate) fn largest_automatic_size(&self) -> (u32, u32) {
+        (self.screen.0 * 11 / 20, self.screen.1 * 7 / 10)
+    }
+
     /// Give the window the picture's own size, shrunk to suit the screen, so
     /// there is no border around it. XV's "Normal", applied to each picture.
     pub(crate) fn fit_window_to_picture(&mut self) {
@@ -885,10 +927,8 @@ impl App {
         }
         let Some(p) = &self.picture else { return };
         let (w, h) = (u64::from(p.image.width()), u64::from(p.image.height()));
-        let (sw, sh) = (
-            u64::from(self.screen.0) * 4 / 5,
-            u64::from(self.screen.1) * 4 / 5,
-        );
+        let (sw, sh) = self.largest_automatic_size();
+        let (sw, sh) = (u64::from(sw), u64::from(sh));
         let (w, h) = if w <= sw && h <= sh {
             (w, h)
         } else if w * sh > h * sw {

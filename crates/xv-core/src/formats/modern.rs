@@ -29,7 +29,7 @@ pub(super) fn try_decode(data: &[u8], ext: &str) -> Option<Result<Decoded, Error
 }
 
 /// Turn straight RGBA into our pixels, composited onto black.
-pub(super) fn from_rgba(
+pub(crate) fn from_rgba(
     w: usize,
     h: usize,
     rgba: &[u8],

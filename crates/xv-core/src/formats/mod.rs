@@ -3,7 +3,7 @@
 mod avif;
 mod external;
 mod legacy;
-mod modern;
+pub(crate) mod modern;
 mod pages;
 
 use std::io::Read;

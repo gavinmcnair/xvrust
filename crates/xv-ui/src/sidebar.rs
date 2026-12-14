@@ -140,9 +140,7 @@ impl App {
         self.view.zoom = None;
         if self.sidebar.open {
             // A window hugging a small picture is no use for browsing.
-            let (sw, sh) = self.screen;
-            let w = (self.view_size.0 + self.sidebar_width()).max(sw * 3 / 5);
-            let h = self.view_size.1.max(sh * 3 / 5);
+            let (w, h) = self.largest_automatic_size();
             if !self.keep_size && !self.fullscreen() {
                 self.set_view_size(w.into(), h.into());
                 self.fill = false;

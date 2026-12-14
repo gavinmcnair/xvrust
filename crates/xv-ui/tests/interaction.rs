@@ -106,7 +106,7 @@ fn the_window_takes_each_pictures_size() {
     let mut app = App::new(vec![wide]);
     app.set_screen_size(100, 100);
     app.start();
-    assert_eq!(resized(&mut app), (80, 40));
+    assert_eq!(resized(&mut app), (55, 27));
 }
 
 #[test]
@@ -593,7 +593,7 @@ fn the_sidebar_browses_without_moving_the_window() {
     window_is(&mut app, 40, 30);
     key(&mut app, Window::Image, Key::Char('b'));
     let (w, h) = resized(&mut app);
-    assert!(w >= 1152 && h >= 648, "room to browse: {w}x{h}");
+    assert!(w >= 1000 && h >= 700, "room to browse: {w}x{h}");
     app.render(Window::Image, w, h);
     settle(&mut app);
     app.render(Window::Image, w, h);
@@ -673,4 +673,35 @@ fn ctrl_delete_trashes_at_once_and_moves_on() {
     );
     assert!(!f.files[0].exists() && f.files[0].with_extension("gone").exists());
     assert_eq!(app.title(Window::Image), "xv 1.png");
+}
+
+#[test]
+fn animations_play_until_stepped_by_hand() {
+    let f = Fixture::new("pages");
+    // A two-frame 2x1 GIF: black, then white.
+    let frame = |index: u8| {
+        let code = [0x44 | index << 3, 0x01];
+        let mut v = vec![0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2];
+        v.extend(code);
+        v.push(0);
+        v
+    };
+    let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+    gif.extend(frame(0));
+    gif.extend(frame(1));
+    gif.push(0x3b);
+    let path = f.dir.join("two.gif");
+    std::fs::write(&path, gif).unwrap();
+    let mut app = App::new(vec![path]);
+    app.start();
+    let start = std::time::Instant::now();
+    let mut seen = 0;
+    while seen < 3 {
+        seen += u32::from(app.tick());
+        assert!(start.elapsed().as_secs() < 5, "stuck after {seen} frames");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.animating() && app.busy());
+    key(&mut app, Window::Image, Key::PageDown);
+    assert!(!app.animating() && !app.busy());
 }
