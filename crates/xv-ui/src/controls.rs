@@ -192,6 +192,8 @@ impl App {
                 item("Best 24->8", "", Cmd::Reduce { quick: false }),
             ],
             2 => vec![
+                item("Undo", "^z", Cmd::Undo),
+                item("Redo", "^y", Cmd::Redo),
                 item("Undo All", "M-u", Cmd::UndoAll),
                 separator(),
                 item("Blur", "M-b", Cmd::Alg(A::Blur)),

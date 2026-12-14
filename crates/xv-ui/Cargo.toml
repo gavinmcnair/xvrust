@@ -7,6 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+trash = "5.4.2"
 xv-core = { version = "0.1.0", path = "../xv-core" }
 
 [dev-dependencies]

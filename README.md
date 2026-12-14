@@ -45,12 +45,18 @@ window at its own size (shrunk to suit the screen); `w` keeps the window fixed.
 | middle-click | pixel value |
 | PageUp, PageDown | pages of a PDF or TIFF, frames of a GIF |
 | `c` `u` `C` | crop, uncrop, autocrop |
+| Ctrl-`z`, Ctrl-`y` | undo, redo |
+| Ctrl-Delete | move the file to the trash |
+| `w` | keep the window one size |
 | Alt-`c` `x` `v` `d` | copy, cut, paste, clear |
 | `e` `S` `P` `A` | colour editor, set size, pad, annotate |
 | Ctrl-`l` `s` | load, save |
 | Ctrl-`c` `t` `g` `p` | comments, text/hex view, grab, print |
 
 Slideshow: `xvr --wait 5 [--wrap] [--random] DIR`.
+
+Pictures with an embedded colour profile (most phone photos) are converted to
+sRGB. CMYK profiles are not yet applied.
 
 ## Formats
 

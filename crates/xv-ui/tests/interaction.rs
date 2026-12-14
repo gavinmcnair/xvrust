@@ -633,3 +633,44 @@ fn loading_from_another_folder_brings_that_folder() {
     key(&mut app, Window::Image, Key::Right);
     assert_eq!(app.title(Window::Image), "xv 2.png");
 }
+
+#[test]
+fn changes_can_be_undone_and_redone_step_by_step() {
+    let f = Fixture::new("undo");
+    let mut app = f.app();
+    let undo = |app: &mut App| chord(app, 'z', true, false);
+    let redo = |app: &mut App| chord(app, 'y', true, false);
+    key(&mut app, Window::Image, Key::Char('t'));
+    assert_eq!(resized(&mut app), (30, 40));
+    window_is(&mut app, 30, 40);
+    drag(&mut app, (0, 0), (9, 19));
+    key(&mut app, Window::Image, Key::Char('c'));
+    assert_eq!(resized(&mut app), (10, 20));
+    undo(&mut app);
+    assert_eq!(resized(&mut app), (30, 40));
+    undo(&mut app);
+    assert_eq!(resized(&mut app), (40, 30));
+    undo(&mut app);
+    assert_eq!(app.take_resize(), None, "nothing left");
+    redo(&mut app);
+    redo(&mut app);
+    assert_eq!(resized(&mut app), (10, 20));
+}
+
+#[test]
+fn ctrl_delete_trashes_at_once_and_moves_on() {
+    let f = Fixture::new("trash");
+    let mut app = f.app();
+    app.set_remover(|p| std::fs::rename(p, p.with_extension("gone")).map_err(|e| e.to_string()));
+    let (ctrl, alt) = (true, false);
+    app.handle(
+        Window::Image,
+        Event::Key {
+            key: Key::Delete,
+            ctrl,
+            alt,
+        },
+    );
+    assert!(!f.files[0].exists() && f.files[0].with_extension("gone").exists());
+    assert_eq!(app.title(Window::Image), "xv 1.png");
+}

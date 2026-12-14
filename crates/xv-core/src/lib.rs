@@ -1,5 +1,6 @@
 //! Image model, file I/O and pixel operations for xvrust. No UI code lives here.
 
+mod colour;
 mod comments;
 mod formats;
 mod io;

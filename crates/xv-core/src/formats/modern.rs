@@ -59,6 +59,7 @@ fn from_decoder(decoder: impl ImageDecoder, format: &'static str) -> Result<Deco
         return Err(Error::BadSize(w, h));
     }
     let orientation = decoder.orientation().ok();
+    let profile = decoder.icc_profile().ok().flatten();
     let greyscale = !decoder.color_type().has_color();
     let mut img = DynamicImage::from_decoder(decoder)?;
     if let Some(o) = orientation {
@@ -68,6 +69,9 @@ fn from_decoder(decoder: impl ImageDecoder, format: &'static str) -> Result<Deco
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     let mut out = from_rgba(w, h, rgba.as_raw(), format)?;
     out.greyscale = greyscale;
+    if let (Some(icc), false) = (profile, greyscale) {
+        crate::colour::to_srgb(&mut out.pixels, &icc);
+    }
     Ok(out)
 }
 

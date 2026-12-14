@@ -61,6 +61,10 @@ pub enum Cmd {
     Mode8(bool),
     LockMode,
     UndoAll,
+    Undo,
+    Redo,
+    /// Move the current file to the trash without asking.
+    Trash,
     Alg(Algorithm),
     /// Reduce to 8 bits for good: quickly by dithering, or by median cut.
     Reduce {
@@ -125,6 +129,8 @@ pub(crate) struct Meta {
     pub pages: u32,
 }
 
+type Remove = fn(&Path) -> Result<(), String>;
+
 /// A rectangle in window coordinates, possibly larger than the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
@@ -140,6 +146,56 @@ pub(crate) struct Picture {
     before_algorithms: Option<Arc<Image>>,
     before_crop: Option<Arc<Image>>,
     pub meta: Meta,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+}
+
+/// The picture as it was before a change.
+struct Snapshot {
+    image: Arc<Image>,
+    before_algorithms: Option<Arc<Image>>,
+    before_crop: Option<Arc<Image>>,
+}
+
+/// Memory the undo steps may hold, and the most there can be of them.
+const UNDO_BYTES: usize = 512 << 20;
+const UNDO_STEPS: usize = 50;
+
+impl Picture {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            image: self.image.clone(),
+            before_algorithms: self.before_algorithms.clone(),
+            before_crop: self.before_crop.clone(),
+        }
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.image = s.image;
+        self.before_algorithms = s.before_algorithms;
+        self.before_crop = s.before_crop;
+    }
+
+    /// Call before changing anything, so the change can be undone.
+    fn remember(&mut self) {
+        self.redo.clear();
+        let now = self.snapshot();
+        self.undo.push(now);
+        let mut used = 0;
+        let keep = self
+            .undo
+            .iter()
+            .rev()
+            .take(UNDO_STEPS)
+            .take_while(|s| {
+                used += s.image.pixels().len() * 3;
+                used <= UNDO_BYTES
+            })
+            .count();
+        // The last step is always kept, however large the picture.
+        let extra = self.undo.len() - keep.max(1);
+        self.undo.drain(..extra);
+    }
 }
 
 /// Size of the picture shown when no file is loaded.
@@ -188,6 +244,8 @@ pub struct App {
     pub(crate) sidebar: Sidebar,
     /// The file list is one folder, gathered for browsing.
     folder_list: bool,
+    /// How files are got rid of; replaced in tests.
+    remove: Remove,
     /// The file being waited for.
     pending: Option<Pending>,
 }
@@ -249,6 +307,7 @@ impl App {
             thumbs: Thumbs::default(),
             sidebar: Sidebar::default(),
             folder_list: false,
+            remove: |path| trash::delete(path).map_err(|e| e.to_string()),
             pending: None,
         }
     }
@@ -553,6 +612,11 @@ impl App {
         self.status = [msg.into(), String::new()];
     }
 
+    /// Replace how files are removed, so tests need not fill the real trash.
+    pub fn set_remover(&mut self, remove: fn(&Path) -> Result<(), String>) {
+        self.remove = remove;
+    }
+
     /// Decode on background threads and read neighbouring files ahead.
     pub fn background_loading(&mut self) {
         self.loader = Some(Loader::new());
@@ -679,6 +743,8 @@ impl App {
             image: loaded.image.clone(),
             before_algorithms: None,
             before_crop: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
         self.view.selection = None;
         self.view.zoom = None;
@@ -725,6 +791,7 @@ impl App {
     /// Change the picture's pixels, keeping the original for "Undo All".
     pub(crate) fn edit(&mut self, f: impl FnOnce(&Image) -> Image) {
         if let Some(p) = &mut self.picture {
+            p.remember();
             let new = f(&p.image);
             let resized = (new.width(), new.height()) != (p.image.width(), p.image.height());
             let old = std::mem::replace(&mut p.image, Arc::new(new));
@@ -837,6 +904,7 @@ impl App {
     /// Apply a geometric change to the picture and its undo copies alike.
     fn transform(&mut self, f: impl Fn(&Image) -> Image) {
         if let Some(p) = &mut self.picture {
+            p.remember();
             let g = |i: &Arc<Image>| Arc::new(f(i));
             p.image = Arc::new(f(&p.image));
             p.before_algorithms = p.before_algorithms.as_ref().map(g);
@@ -855,6 +923,7 @@ impl App {
         if cropped == *p.image {
             return;
         }
+        p.remember();
         let old = std::mem::replace(&mut p.image, Arc::new(cropped));
         p.before_crop.get_or_insert(old);
         p.before_algorithms = p
@@ -934,6 +1003,9 @@ impl App {
             Cmd::Delete => self.ask_delete(),
             Cmd::DeleteEntry => self.delete(false),
             Cmd::DeleteFile => self.delete(true),
+            Cmd::Trash => self.delete(true),
+            Cmd::Undo => self.travel(true),
+            Cmd::Redo => self.travel(false),
             Cmd::Quit => self.quit = true,
             Cmd::Crop => match self.view.selection {
                 Some(r) => self.crop_to(r),
@@ -941,6 +1013,9 @@ impl App {
             },
             Cmd::Uncrop => {
                 if let Some(p) = &mut self.picture {
+                    if p.before_crop.is_some() {
+                        p.remember();
+                    }
                     if let Some(full) = p.before_crop.take() {
                         p.image = full;
                         p.before_algorithms = None;
@@ -1052,6 +1127,9 @@ impl App {
             }
             Cmd::UndoAll => {
                 if let Some(p) = &mut self.picture {
+                    if p.before_algorithms.is_some() {
+                        p.remember();
+                    }
                     if let Some(original) = p.before_algorithms.take() {
                         p.image = original;
                         self.view.selection = None;
@@ -1064,6 +1142,7 @@ impl App {
                 if let Some(p) = &mut self.picture {
                     let area = area.unwrap_or_else(|| p.image.bounds());
                     let out = ops::apply(&p.image, alg, area);
+                    p.remember();
                     let old = std::mem::replace(&mut p.image, Arc::new(out));
                     p.before_algorithms.get_or_insert(old);
                     self.changed();
@@ -1109,6 +1188,7 @@ impl App {
                 "wheel + - : zoom    z : fit    1 : 1:1",
                 "f : full screen    arrows : pan / browse",
                 "w : keep window size    b : sidebar",
+                "^z  ^y : undo, redo    ^Delete : to trash",
                 "Alt-c x v d : copy, cut, paste, clear",
                 "S  P  A : set size, pad, annotate",
                 "^c  ^t  ^g  ^p : comments, text, grab, print",
@@ -1125,6 +1205,9 @@ impl App {
             (true, _, Key::Char('v')) => Cmd::Browser,
             (true, _, Key::Char('a')) => Cmd::About,
             (true, _, Key::Char('q')) => Cmd::Quit,
+            (true, _, Key::Char('z')) => Cmd::Undo,
+            (true, _, Key::Char('y' | 'Z')) => Cmd::Redo,
+            (true, _, Key::Delete | Key::Backspace) => Cmd::Trash,
             (true, _, Key::Char('c')) => Cmd::Comments,
             (true, _, Key::Char('t')) => Cmd::TextView,
             (true, _, Key::Char('g')) => Cmd::Grab,
@@ -1215,14 +1298,44 @@ impl App {
                 format!("Delete '{}'?", file_name(&self.files[i])),
                 String::new(),
                 "List Entry removes it from the list only.".into(),
-                "Disk File deletes the file permanently.".into(),
+                "To Trash moves the file to the trash.".into(),
             ],
             buttons: vec![
                 ("List Entry", Some(PopupAction::Cmd(Cmd::DeleteEntry))),
-                ("Disk File", Some(PopupAction::Cmd(Cmd::DeleteFile))),
+                ("To Trash", Some(PopupAction::Cmd(Cmd::DeleteFile))),
                 ("Cancel", None),
             ],
         });
+    }
+
+    /// Step back (or forward again) through the changes to this picture.
+    fn travel(&mut self, back: bool) {
+        let Some(p) = &mut self.picture else { return };
+        let (from, to) = if back {
+            (&mut p.undo, &mut p.redo)
+        } else {
+            (&mut p.redo, &mut p.undo)
+        };
+        let Some(s) = from.pop() else {
+            let what = if back { "undo" } else { "redo" };
+            self.say(format!("Nothing to {what}."));
+            return;
+        };
+        to.push(Snapshot {
+            image: p.image.clone(),
+            before_algorithms: p.before_algorithms.clone(),
+            before_crop: p.before_crop.clone(),
+        });
+        p.restore(s);
+        let (w, h) = (p.image.width(), p.image.height());
+        self.view.selection = None;
+        self.view.zoom = None;
+        self.changed();
+        self.fit_window_to_picture();
+        self.say(format!(
+            "{} ({w}x{h})",
+            if back { "Undone" } else { "Redone" }
+        ));
     }
 
     fn ask_print(&mut self) {
@@ -1244,11 +1357,12 @@ impl App {
     fn delete(&mut self, from_disk: bool) {
         let Some(i) = self.current else { return };
         if from_disk {
-            if let Err(e) = std::fs::remove_file(&self.files[i]) {
-                self.say(format!("Couldn't delete: {e}"));
+            if let Err(e) = (self.remove)(&self.files[i]) {
+                self.say(format!("Couldn't move to the trash: {e}"));
                 return;
             }
         }
+        let gone = file_name(&self.files[i]);
         if let Some(loader) = &self.loader {
             loader.forget(&self.files[i]);
         }
@@ -1260,6 +1374,9 @@ impl App {
         self.changed();
         if !self.files.is_empty() {
             self.select(i.min(self.files.len() - 1));
+        }
+        if from_disk {
+            self.say(format!("Moved '{gone}' to the trash."));
         }
     }
 

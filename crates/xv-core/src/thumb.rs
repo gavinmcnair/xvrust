@@ -118,9 +118,15 @@ fn jpeg(data: &[u8], max_w: u32, max_h: u32) -> Option<Image> {
         out.apply_orientation(o);
     }
     let out = out.into_rgb8();
-    Some(Image::from_fn(out.width(), out.height(), |x, y| {
-        out.get_pixel(x, y).0
-    }))
+    let mut out = Image::from_fn(out.width(), out.height(), |x, y| out.get_pixel(x, y).0);
+    // The profile sits in the headers, which were read above.
+    let icc = image::codecs::jpeg::JpegDecoder::new(Cursor::new(data))
+        .ok()
+        .and_then(|mut d| image::ImageDecoder::icc_profile(&mut d).ok().flatten());
+    if let Some(icc) = icc {
+        crate::colour::to_srgb(out.pixels_mut(), &icc);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
