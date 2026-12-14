@@ -1,0 +1,13 @@
+[package]
+name = "xv-ui"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xv-core = { version = "0.1.0", path = "../xv-core" }
+
+[dev-dependencies]
+xv-core = { path = "../xv-core" }

@@ -1,0 +1,493 @@
+//! `xvr`: the native Wayland shell around `xv-ui`.
+//!
+//! It owns the windows, turns compositor events into UI events and copies the
+//! UI's pixel buffers to the screen. All behaviour lives in `xv-ui`.
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use clap::Parser;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::window::{Window as WinitWindow, WindowId};
+use xv_ui::{App, Button, Event, Key, Window};
+
+/// An image viewer in the style of John Bradley's XV. Wayland only.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Slideshow: move to the next file after this many seconds.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..=3600))]
+    wait: Option<u32>,
+
+    /// With --wait, start again after the last file.
+    #[arg(long, requires = "wait")]
+    wrap: bool,
+
+    /// Show the files in a random order.
+    #[arg(long)]
+    random: bool,
+
+    /// Images to view. A directory stands for the files inside it.
+    files: Vec<PathBuf>,
+
+    /// Pixel size of the interface, 1 to 4. The default follows the display.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    scale: Option<u32>,
+}
+
+fn expand(args: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in args {
+        if path.is_dir() {
+            let mut inside: Vec<PathBuf> = std::fs::read_dir(&path)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| Some(e.ok()?.path()))
+                .filter(|p| p.is_file())
+                .collect();
+            inside.sort();
+            out.extend(inside);
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Each kind of window has its own id, because desktops that remember window
+/// geometry do so per id.
+fn app_id(which: Window) -> &'static str {
+    match which {
+        Window::Image => "xvrust",
+        Window::Controls => "xvrust-controls",
+        Window::Files => "xvrust-files",
+        Window::Info => "xvrust-info",
+        Window::Browser => "xvrust-schnauzer",
+        Window::Tool => "xvrust-tool",
+    }
+}
+
+/// Equal but for rounding between logical and device pixels.
+fn near(a: PhysicalSize<u32>, b: PhysicalSize<u32>) -> bool {
+    a.width.abs_diff(b.width) <= 2 && a.height.abs_diff(b.height) <= 2
+}
+
+struct Surface {
+    window: Rc<WinitWindow>,
+    surface: softbuffer::Surface<OwnedDisplayHandle, Rc<WinitWindow>>,
+    title: String,
+    pointer: (i32, i32),
+    wheel: f64,
+    /// Until then the image window refuses sizes other than its own.
+    insist_until: Instant,
+}
+
+struct Shell {
+    app: App,
+    context: softbuffer::Context<OwnedDisplayHandle>,
+    surfaces: HashMap<Window, Surface>,
+    modifiers: ModifiersState,
+    started: bool,
+    /// The `--scale` option.
+    scale: Option<u32>,
+    /// The image window's size once a command or the user has set one.
+    held: Option<PhysicalSize<u32>>,
+    /// Sizes the desktop may still try to push back onto the image window.
+    refused: Vec<PhysicalSize<u32>>,
+    error: Option<anyhow::Error>,
+}
+
+impl Shell {
+    /// Device pixels per UI pixel. Always a whole number, because xv's bitmap
+    /// fonts turn to mush when stretched by a fraction. A picture is shown at
+    /// one image pixel per device pixel.
+    fn pixel_scale(&self, which: Window, display_scale: f64) -> u32 {
+        if which == Window::Image && self.app.has_picture() {
+            1
+        } else {
+            self.ui_scale(display_scale)
+        }
+    }
+
+    fn ui_scale(&self, display_scale: f64) -> u32 {
+        self.scale
+            .unwrap_or_else(|| (display_scale.round() as u32).clamp(1, 4))
+    }
+
+    /// The size in device pixels that a window wants to be.
+    fn wanted_size(&self, which: Window, display_scale: f64) -> PhysicalSize<u32> {
+        let k = self.ui_scale(display_scale);
+        match which {
+            // One size, whatever is loaded into it.
+            Window::Image => self.held.unwrap_or_else(|| {
+                let (w, h) = App::START_SIZE;
+                PhysicalSize::new(w * k, h * k)
+            }),
+            other => {
+                let (w, h) = self.app.geometry(other).0;
+                PhysicalSize::new(w * k, h * k)
+            }
+        }
+    }
+
+    /// Handle the image window being given a size. Desktops that remember
+    /// geometry send the remembered size again on every focus change, so a
+    /// size refused once is refused from then on. Returns false if refused.
+    fn accept_size(&mut self, size: PhysicalSize<u32>) -> bool {
+        let Some(s) = self.surfaces.get(&Window::Image) else {
+            return true;
+        };
+        let window = s.window.clone();
+        let wanted = self.wanted_size(Window::Image, window.scale_factor());
+        if near(size, wanted) || window.is_maximized() || window.fullscreen().is_some() {
+            return true;
+        }
+        let stale = self.refused.iter().any(|r| near(*r, size));
+        if stale || Instant::now() < s.insist_until {
+            if !stale {
+                self.refused.push(size);
+            }
+            let _ = window.request_inner_size(wanted);
+            return false;
+        }
+        // The user resized it.
+        self.held = Some(size);
+        true
+    }
+
+    /// Give the image window the size a command asked for.
+    fn resize_image(&mut self, size: PhysicalSize<u32>) {
+        let Some(s) = self.surfaces.get(&Window::Image) else {
+            return;
+        };
+        let window = s.window.clone();
+        let old = self.wanted_size(Window::Image, window.scale_factor());
+        self.refused.retain(|r| !near(*r, size));
+        if !near(old, size) {
+            self.refused.push(old);
+        }
+        self.held = Some(size);
+        // A `Some` answer means the size changed at once, with no event.
+        let _ = window.request_inner_size(size);
+    }
+
+    fn create(&self, el: &ActiveEventLoop, which: Window) -> Result<Surface> {
+        let (_, (min_w, min_h)) = self.app.geometry(which);
+        // A first guess; corrected below once the window knows its scale.
+        let guess = el
+            .primary_monitor()
+            .or_else(|| el.available_monitors().next())
+            .map_or(1.0, |m| m.scale_factor());
+        let title = self.app.title(which);
+        let attributes = WinitWindow::default_attributes()
+            .with_title(&title)
+            .with_name(app_id(which), "xvrust")
+            .with_inner_size(self.wanted_size(which, guess))
+            // The window does not know its scale yet, so give the minimum in
+            // logical units, low enough for any scale. Too high a minimum makes
+            // the compositor override the size asked for.
+            .with_min_inner_size(LogicalSize::new(min_w * 3 / 4, min_h * 3 / 4));
+        let window = Rc::new(el.create_window(attributes)?);
+        let scale = window.scale_factor();
+        let _ = window.request_inner_size(self.wanted_size(which, scale));
+        let surface = softbuffer::Surface::new(&self.context, window.clone())
+            .map_err(|e| anyhow::anyhow!("cannot create a surface: {e}"))?;
+        Ok(Surface {
+            window,
+            surface,
+            title,
+            pointer: (0, 0),
+            wheel: 0.0,
+            insist_until: Instant::now() + Duration::from_millis(700),
+        })
+    }
+
+    /// Make the real windows match what the application wants.
+    fn sync(&mut self, el: &ActiveEventLoop) {
+        if self.app.quit_requested() {
+            el.exit();
+            return;
+        }
+        for which in Window::ALL {
+            if !self.app.is_open(which) {
+                self.surfaces.remove(&which);
+            } else if !self.surfaces.contains_key(&which) {
+                match self.create(el, which) {
+                    Ok(s) => {
+                        if which == Window::Image {
+                            let size = self.wanted_size(which, s.window.scale_factor());
+                            self.app.handle(
+                                which,
+                                Event::Resize {
+                                    w: size.width,
+                                    h: size.height,
+                                },
+                            );
+                        }
+                        self.surfaces.insert(which, s);
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        el.exit();
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some((w, h)) = self.app.take_resize() {
+            self.resize_image(PhysicalSize::new(w, h));
+        }
+        for (which, s) in &mut self.surfaces {
+            let title = self.app.title(*which);
+            if title != s.title {
+                s.window.set_title(&title);
+                s.title = title;
+            }
+            s.window.request_redraw();
+        }
+    }
+
+    fn redraw(&mut self, which: Window) -> Result<()> {
+        let Some(s) = self.surfaces.get(&which) else {
+            return Ok(());
+        };
+        let s_scale = s.window.scale_factor();
+        let physical = s.window.inner_size();
+        let (Some(pw), Some(ph)) = (
+            NonZeroU32::new(physical.width),
+            NonZeroU32::new(physical.height),
+        ) else {
+            return Ok(());
+        };
+        let k = self.pixel_scale(which, s_scale);
+        let canvas = self.app.render(
+            which,
+            physical.width.div_ceil(k),
+            physical.height.div_ceil(k),
+        );
+        let Some(s) = self.surfaces.get_mut(&which) else {
+            return Ok(());
+        };
+        let failed = |e| anyhow::anyhow!("drawing failed: {e}");
+        s.surface.resize(pw, ph).map_err(failed)?;
+        let mut buffer = s.surface.buffer_mut().map_err(failed)?;
+        let (cw, k) = (canvas.width() as usize, k as usize);
+        for (y, row) in buffer.chunks_exact_mut(pw.get() as usize).enumerate() {
+            let source = &canvas.pixels()[y / k * cw..][..cw];
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = source[x / k];
+            }
+        }
+        s.window.pre_present_notify();
+        buffer.present().map_err(failed)
+    }
+
+    fn translate(&mut self, which: Window, event: WindowEvent) -> Option<Event> {
+        let scale = self.surfaces.get(&which)?.window.scale_factor();
+        let k = self.pixel_scale(which, scale);
+        let s = self.surfaces.get_mut(&which)?;
+        let (x, y) = s.pointer;
+        match event {
+            WindowEvent::CloseRequested => Some(Event::Close),
+            WindowEvent::Resized(size) => {
+                // The image window is measured in device pixels.
+                let k = if which == Window::Image { 1 } else { k };
+                Some(Event::Resize {
+                    w: size.width.div_ceil(k),
+                    h: size.height.div_ceil(k),
+                })
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let PhysicalPosition { x, y } = position;
+                let k = f64::from(k);
+                s.pointer = ((x / k) as i32, (y / k) as i32);
+                Some(Event::Move {
+                    x: s.pointer.0,
+                    y: s.pointer.1,
+                })
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Middle => Button::Middle,
+                    MouseButton::Right => Button::Right,
+                    _ => return None,
+                };
+                Some(match state {
+                    ElementState::Pressed => Event::Press { button, x, y },
+                    ElementState::Released => Event::Release { button, x, y },
+                })
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                s.wheel -= match delta {
+                    MouseScrollDelta::LineDelta(_, dy) => f64::from(dy) * 3.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y / scale / 16.0,
+                };
+                let lines = s.wheel.trunc();
+                s.wheel -= lines;
+                (lines != 0.0).then_some(Event::Wheel {
+                    x,
+                    y,
+                    lines: lines as i32,
+                })
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                None
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return None;
+                }
+                Some(Event::Key {
+                    key: key(&event.logical_key)?,
+                    ctrl: self.modifiers.control_key(),
+                    alt: self.modifiers.alt_key(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn key(k: &WinitKey) -> Option<Key> {
+    Some(match k {
+        WinitKey::Character(s) => Key::Char(s.chars().next()?),
+        WinitKey::Named(n) => match n {
+            NamedKey::Space => Key::Char(' '),
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+impl ApplicationHandler for Shell {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if !self.started {
+            self.started = true;
+            let monitor = el
+                .primary_monitor()
+                .or_else(|| el.available_monitors().next());
+            if let Some(m) = monitor {
+                let size = m.size();
+                self.app.set_screen_size(size.width, size.height);
+            }
+            self.app.start();
+        }
+        self.sync(el);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(which) = self
+            .surfaces
+            .iter()
+            .find_map(|(w, s)| (s.window.id() == id).then_some(*w))
+        else {
+            return;
+        };
+        match event {
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.redraw(which) {
+                    self.error = Some(e);
+                    el.exit();
+                }
+            }
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let size = self.wanted_size(which, scale_factor);
+                let _ = inner_size_writer.request_inner_size(size);
+                self.sync(el);
+            }
+            other => {
+                if let WindowEvent::Resized(size) = other {
+                    if which == Window::Image && !self.accept_size(size) {
+                        return;
+                    }
+                }
+                if let Some(event) = self.translate(which, other) {
+                    if self.app.handle(which, event) {
+                        self.sync(el);
+                    }
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.app.tick() {
+            self.sync(el);
+        }
+        el.set_control_flow(if self.app.busy() {
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50))
+        } else {
+            ControlFlow::Wait
+        });
+    }
+}
+
+/// Fisher-Yates with a generator seeded from the clock.
+fn shuffle(files: &mut [PathBuf]) {
+    let mut seed = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(1, |d| d.as_nanos() as u64)
+        | 1;
+    for i in (1..files.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        files.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let event_loop = EventLoop::new()
+        .context("cannot connect to a Wayland compositor (xvr does not run on plain X11)")?;
+    let context = softbuffer::Context::new(event_loop.owned_display_handle())
+        .map_err(|e| anyhow::anyhow!("cannot set up drawing: {e}"))?;
+    let mut files = expand(args.files);
+    if args.random {
+        shuffle(&mut files);
+    }
+    let mut app = App::new(files);
+    if let Some(seconds) = args.wait {
+        app.slideshow(Duration::from_secs(seconds.into()), args.wrap);
+    }
+    let mut shell = Shell {
+        app,
+        context,
+        surfaces: HashMap::new(),
+        modifiers: ModifiersState::empty(),
+        started: false,
+        scale: args.scale,
+        held: None,
+        refused: Vec::new(),
+        error: None,
+    };
+    event_loop.run_app(&mut shell)?;
+    shell.error.map_or(Ok(()), Err)
+}
