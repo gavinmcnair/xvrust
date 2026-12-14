@@ -82,6 +82,18 @@ pub enum Event {
         x: i32,
         y: i32,
     },
+    /// Zoom the picture about `(x, y)`; 120 units is one notch of a mouse
+    /// wheel, and positive is closer.
+    Zoom {
+        x: i32,
+        y: i32,
+        amount: i32,
+    },
+    /// Drag the picture by this many device pixels.
+    Pan {
+        dx: i32,
+        dy: i32,
+    },
     /// Positive `lines` scrolls towards the end.
     Wheel {
         x: i32,

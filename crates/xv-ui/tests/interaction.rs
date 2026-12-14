@@ -234,6 +234,11 @@ fn random_input_does_not_panic() {
     let keys = [
         Key::Char(' '),
         Key::Char('t'),
+        Key::Char('+'),
+        Key::Char('z'),
+        Key::Char('1'),
+        Key::Left,
+        Key::Char('f'),
         Key::Char('h'),
         Key::Char('c'),
         Key::Char('u'),
@@ -263,7 +268,16 @@ fn random_input_does_not_panic() {
         };
         let (x, y) = (rand(480) - 20, rand(380) - 10);
         let button = [Button::Left, Button::Left, Button::Middle, Button::Right][rand(4) as usize];
-        let event = match rand(6) {
+        let event = match rand(8) {
+            6 => Event::Zoom {
+                x,
+                y,
+                amount: (rand(9) - 4) * 120,
+            },
+            7 => Event::Pan {
+                dx: rand(400) - 200,
+                dy: rand(400) - 200,
+            },
             0 => Event::Press { button, x, y },
             1 => Event::Release { button, x, y },
             2 => Event::Move { x, y },
@@ -409,4 +423,82 @@ fn page_keys_walk_an_animation() {
     key(&mut app, Window::Image, Key::PageDown);
     key(&mut app, Window::Image, Key::PageUp);
     assert_eq!(app.title(Window::Image), "xv two.gif (page 1 of 2)");
+}
+
+#[test]
+fn one_named_file_browses_its_folder_in_natural_order() {
+    let f = Fixture::new("folder");
+    for name in ["10.png", "3.png"] {
+        std::fs::copy(&f.files[0], f.dir.join(name)).unwrap();
+    }
+    std::fs::write(f.dir.join("notes.txt"), "not a picture").unwrap();
+    let mut app = App::new(vec![f.files[1].clone()]);
+    app.start();
+    assert_eq!(app.title(Window::Image), "xv 1.png");
+    for want in ["xv 2.png", "xv 3.png", "xv 10.png", "xv 10.png"] {
+        key(&mut app, Window::Image, Key::Right);
+        assert_eq!(app.title(Window::Image), want);
+    }
+    for _ in 0..9 {
+        key(&mut app, Window::Image, Key::Left);
+    }
+    assert_eq!(app.title(Window::Image), "xv 0.png");
+}
+
+#[test]
+fn zoom_pan_and_select_while_zoomed() {
+    let f = Fixture::new("zoom");
+    let mut app = f.app();
+    // The 40x30 picture fills a 40x30 window.
+    window_is(&mut app, 40, 30);
+    let whole = app.render(Window::Image, 40, 30);
+    for _ in 0..12 {
+        app.handle(
+            Window::Image,
+            Event::Zoom {
+                x: 0,
+                y: 0,
+                amount: 120,
+            },
+        );
+    }
+    // Zooming about the top left corner keeps that corner in view.
+    let near = app.render(Window::Image, 40, 30);
+    assert_eq!(near.pixels()[0], whole.pixels()[0]);
+    assert_eq!(app.take_resize(), None, "zooming keeps the window");
+    // Drag far to the lower right, then select: the edge is the limit.
+    app.handle(
+        Window::Image,
+        Event::Pan {
+            dx: -9999,
+            dy: -9999,
+        },
+    );
+    drag(&mut app, (0, 0), (39, 29));
+    key(&mut app, Window::Image, Key::Char('c'));
+    key(&mut app, Window::Image, Key::Char('n'));
+    let (w, h) = resized(&mut app);
+    assert!(w < 10 && h < 10, "cropped to the magnified corner: {w}x{h}");
+}
+
+#[test]
+fn zooming_out_stops_at_fit_and_escape_leaves_full_screen() {
+    let f = Fixture::new("full");
+    let mut app = f.app();
+    window_is(&mut app, 200, 150);
+    for _ in 0..8 {
+        key(&mut app, Window::Image, Key::Char('-'));
+    }
+    key(&mut app, Window::Image, Key::Char('1'));
+    key(&mut app, Window::Image, Key::Char('f'));
+    assert!(app.fullscreen());
+    key(&mut app, Window::Image, Key::Escape);
+    key(&mut app, Window::Image, Key::Escape);
+    assert!(!app.fullscreen());
+    // A double click does the same as `f`.
+    click(&mut app, Window::Image, 100, 75);
+    click(&mut app, Window::Image, 100, 75);
+    assert!(app.fullscreen());
+    app.handle(Window::Image, Event::Close);
+    assert!(!app.fullscreen());
 }

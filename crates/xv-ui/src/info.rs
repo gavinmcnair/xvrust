@@ -42,8 +42,8 @@ impl App {
                 "Expansion:",
                 format!(
                     "{:.2}% x {:.2}%  ({} x {})",
-                    pct(shown.w, iw),
-                    pct(shown.h, ih),
+                    pct(shown.w as u32, iw),
+                    pct(shown.h as u32, ih),
                     shown.w,
                     shown.h
                 ),

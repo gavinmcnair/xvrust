@@ -2,19 +2,41 @@
 
 use std::sync::LazyLock;
 
-use xv_core::{ops, Image, Rect};
+use xv_core::{ops, resample, Filter, Image, Rect, Region};
 
-use crate::app::{App, Cmd, Display};
-use crate::canvas::{Area, Canvas, FG, MONO, WHITE};
+use crate::app::{App, Cmd, Display, Place};
+use crate::canvas::{Area, Canvas, BG, FG, FONT, MONO, WHITE};
+use crate::files::Clicks;
 use crate::original_art;
-use crate::{Button, Event};
+use crate::{Button, Event, Key};
+
+/// Magnification chosen by the user, and the picture point kept central.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Zoom {
+    /// Screen pixels per picture pixel.
+    pub scale: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+const MAX_ZOOM: f64 = 64.0;
+
+/// What the cached rendering was made from.
+type Rendered = (u64, Place, (i64, i64));
 
 #[derive(Default)]
 pub(crate) struct View {
     /// Selected rectangle, in image coordinates.
     pub selection: Option<Rect>,
+    pub zoom: Option<Zoom>,
     anchor: Option<(u32, u32)>,
-    cache: Option<((u64, u32, u32), Image)>,
+    /// Where a middle-button drag was last, and whether it has moved.
+    drag: Option<(i32, i32, bool)>,
+    pointer: (i32, i32),
+    clicks: Clicks,
+    cache: Option<(Rendered, Image)>,
+    /// The 8-bit version of the picture, which is slow to make.
+    reduced: Option<(u64, Image)>,
     /// Where the current popup's buttons were last drawn.
     pub popup_buttons: Vec<Area>,
 }
@@ -56,59 +78,110 @@ fn draw_startup(c: &mut Canvas) {
     }
 }
 
+/// A small raised label, as XV draws them, at `ui` times its natural size.
+fn badge(c: &mut Canvas, text: &str, ui: i32) {
+    let (w, h) = (FONT.width(text) + 16, FONT.height() + 8);
+    let mut b = Canvas::new(w as u32, h as u32);
+    b.fill(0, 0, w, h, BG);
+    b.rect(0, 0, w - 1, h - 1, FG);
+    b.bevel(1, 1, w - 3, h - 3, 2, true);
+    b.text(8, 4 + FONT.ascent, text);
+    let (left, top) = (6 * ui, c.height() - (h + 6) * ui);
+    for y in 0..h {
+        for x in 0..w {
+            let ink = b.pixels()[(y * w + x) as usize];
+            c.fill(left + x * ui, top + y * ui, ui, ui, ink);
+        }
+    }
+}
+
 impl App {
     pub(crate) fn draw_view(&mut self, c: &mut Canvas) {
-        let (w, h) = (c.width() as u32, c.height() as u32);
-        let Some(p) = &self.picture else {
+        let (w, h) = (c.width(), c.height());
+        if self.picture.is_none() {
             draw_startup(c);
             return;
+        }
+        let at = self.placement(w as u32, h as u32);
+        c.fill(0, 0, w, h, FG);
+        // Only what the window shows is ever drawn.
+        let left = at.x.max(0);
+        let top = at.y.max(0);
+        let right = (at.x + at.w).min(i64::from(w));
+        let bottom = (at.y + at.h).min(i64::from(h));
+        if right > left && bottom > top {
+            self.render_view(at, (left, top), (right - left, bottom - top));
+            if let Some((_, img)) = &self.view.cache {
+                c.image(left as i32, top as i32, img);
+            }
+        }
+        self.draw_selection(c, at);
+        if let Some(z) = self.view.zoom {
+            let text = format!("{:.0}%", z.scale * 100.0);
+            badge(c, &text, self.ui_scale as i32);
+        }
+    }
+
+    /// Fill the cache with the visible part of the picture.
+    fn render_view(&mut self, at: Place, from: (i64, i64), size: (i64, i64)) {
+        let Some(p) = &self.picture else { return };
+        let key = (self.generation, at, size);
+        if self.view.cache.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        if self.mode8 && self.view.reduced.as_ref().map(|r| r.0) != Some(self.generation) {
+            self.view.reduced = Some((self.generation, ops::quantize_256(&p.image)));
+        }
+        let source = match &self.view.reduced {
+            Some((_, img)) if self.mode8 => img,
+            _ => &p.image,
         };
-        let at = self.placement(w, h);
-        let adjust = self.adjust;
-        let key = (self.generation, at.w, at.h);
-        if self.view.cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            let source = if self.mode8 {
-                ops::quantize_256(&p.image)
-            } else {
-                p.image.clone()
-            };
-            let shown = if (at.w, at.h) == (source.width(), source.height()) {
-                source
-            } else if self.display == Display::Smooth {
-                ops::scale_smooth(&source, at.w, at.h)
-            } else {
-                ops::scale_nearest(&source, at.w, at.h)
-            };
-            // After scaling, so dragging a slider stays quick on big pictures.
-            let shown = ops::adjust(&shown, adjust);
-            let shown = if self.display == Display::Dithered {
-                ops::dither_332(&shown)
-            } else {
-                shown
-            };
-            self.view.cache = Some((key, shown));
-        }
-        c.fill(0, 0, c.width(), c.height(), FG);
-        if let Some((_, img)) = &self.view.cache {
-            c.image(at.x as i32, at.y as i32, img);
-        }
-        if let Some(s) = self.view.selection {
-            let (iw, ih) = (u64::from(p.image.width()), u64::from(p.image.height()));
-            let sx = |v: u32| (u64::from(v) * u64::from(at.w) / iw) as i32 + at.x as i32;
-            let sy = |v: u32| (u64::from(v) * u64::from(at.h) / ih) as i32 + at.y as i32;
-            let (x0, y0) = (sx(s.x), sy(s.y));
-            let (x1, y1) = (sx(s.x + s.w) - 1, sy(s.y + s.h) - 1);
-            let ink = |i: i32| if (i / 6) % 2 == 0 { FG } else { WHITE };
-            // Two pixels thick, so it shows on a dense display.
-            for t in 0..2 {
-                for x in x0..=x1 {
-                    c.point(x, y0 + t, ink(x));
-                    c.point(x, y1 - t, ink(x));
-                }
-                for y in y0..=y1 {
-                    c.point(x0 + t, y, ink(y));
-                    c.point(x1 - t, y, ink(y));
-                }
+        let (iw, ih) = (f64::from(source.width()), f64::from(source.height()));
+        let (sx, sy) = (iw / at.w as f64, ih / at.h as f64);
+        let region = Region {
+            x: (from.0 - at.x) as f64 * sx,
+            y: (from.1 - at.y) as f64 * sy,
+            w: size.0 as f64 * sx,
+            h: size.1 as f64 * sy,
+        };
+        // Far enough in, show the pixels themselves.
+        let filter = if self.display != Display::Smooth || sx < 0.26 {
+            Filter::Nearest
+        } else {
+            Filter::Smooth
+        };
+        let shown = resample(source, region, size.0 as u32, size.1 as u32, filter);
+        // After scaling, so dragging a slider stays quick on big pictures.
+        let shown = ops::adjust(&shown, self.adjust);
+        let shown = if self.display == Display::Dithered {
+            ops::dither_332(&shown)
+        } else {
+            shown
+        };
+        self.view.cache = Some((key, shown));
+    }
+
+    fn draw_selection(&self, c: &mut Canvas, at: Place) {
+        let (Some(s), Some(p)) = (self.view.selection, &self.picture) else {
+            return;
+        };
+        let (iw, ih) = (i64::from(p.image.width()), i64::from(p.image.height()));
+        // Far-off edges are clamped, which keeps the loops short when zoomed.
+        let clamp = |v: i64, limit: i32| v.clamp(-4, i64::from(limit) + 4) as i32;
+        let sx = |v: u32| clamp(i64::from(v) * at.w / iw + at.x, c.width());
+        let sy = |v: u32| clamp(i64::from(v) * at.h / ih + at.y, c.height());
+        let (x0, y0) = (sx(s.x), sy(s.y));
+        let (x1, y1) = (sx(s.x + s.w) - 1, sy(s.y + s.h) - 1);
+        let ink = |i: i32| if i.rem_euclid(12) < 6 { FG } else { WHITE };
+        // Two pixels thick, so it shows on a dense display.
+        for t in 0..2 {
+            for x in x0..=x1 {
+                c.point(x, y0 + t, ink(x));
+                c.point(x, y1 - t, ink(x));
+            }
+            for y in y0..=y1 {
+                c.point(x0 + t, y, ink(y));
+                c.point(x1 - t, y, ink(y));
             }
         }
     }
@@ -117,14 +190,101 @@ impl App {
     fn image_point(&self, x: i32, y: i32) -> Option<(u32, u32)> {
         let p = self.picture.as_ref()?;
         let at = self.placement(self.view_size.0, self.view_size.1);
-        let map = |v: i32, start: u32, view: u32, img: u32| {
-            let v = (v - start as i32).clamp(0, view as i32 - 1) as u64;
-            (v * u64::from(img) / u64::from(view)) as u32
+        let map = |v: i32, start: i64, shown: i64, img: u32| {
+            let v = (i64::from(v) - start).clamp(0, shown - 1);
+            (v * i64::from(img) / shown) as u32
         };
         Some((
             map(x, at.x, at.w, p.image.width()),
             map(y, at.y, at.h, p.image.height()),
         ))
+    }
+
+    /// The zoom in effect, whether or not the user has chosen one.
+    fn current_zoom(&self) -> Option<Zoom> {
+        let p = self.picture.as_ref()?;
+        let (w, h) = self.view_size;
+        let at = self.placement(w, h);
+        let scale = at.w as f64 / f64::from(p.image.width());
+        let centre = |window: u32, start: i64| (f64::from(window) / 2.0 - start as f64) / scale;
+        Some(Zoom {
+            scale,
+            cx: centre(w, at.x),
+            cy: centre(h, at.y),
+        })
+    }
+
+    /// The scale at which the picture just fits, never more than 1.
+    fn fit_scale(&self) -> f64 {
+        let Some(p) = &self.picture else { return 1.0 };
+        let (w, h) = self.view_size;
+        (f64::from(w) / f64::from(p.image.width()))
+            .min(f64::from(h) / f64::from(p.image.height()))
+            .min(1.0)
+    }
+
+    /// Magnify by `factor`, keeping the picture point under `(x, y)` still.
+    pub(crate) fn zoom_about(&mut self, x: i64, y: i64, factor: f64) {
+        let Some(old) = self.current_zoom() else {
+            return;
+        };
+        let (w, h) = self.view_size;
+        let dx = x as f64 - f64::from(w) / 2.0;
+        let dy = y as f64 - f64::from(h) / 2.0;
+        let fit = self.fit_scale();
+        let scale = (old.scale * factor).min(MAX_ZOOM);
+        if factor < 1.0 && scale <= fit * 1.001 {
+            self.view.zoom = None;
+            self.fill = false;
+            return;
+        }
+        let keep = |centre: f64, off: f64| centre + off / old.scale - off / scale;
+        self.view.zoom = Some(Zoom {
+            scale,
+            cx: keep(old.cx, dx),
+            cy: keep(old.cy, dy),
+        });
+        self.say(format!("Zoom {:.0}%", scale * 100.0));
+    }
+
+    pub(crate) fn zoom_to(&mut self, scale: f64) {
+        if let Some(z) = self.current_zoom() {
+            self.view.zoom = Some(Zoom { scale, ..z });
+            self.say(format!("Zoom {:.0}%", scale * 100.0));
+        }
+    }
+
+    fn pan(&mut self, dx: i32, dy: i32) {
+        // Start from where the picture really is, after edge clamping.
+        if self.view.zoom.is_none() {
+            return;
+        }
+        if let Some(z) = self.current_zoom() {
+            self.view.zoom = Some(Zoom {
+                cx: z.cx - f64::from(dx) / z.scale,
+                cy: z.cy - f64::from(dy) / z.scale,
+                ..z
+            });
+        }
+    }
+
+    fn view_key(&mut self, key: Key, ctrl: bool, alt: bool) -> bool {
+        let step = (self.view_size.0.min(self.view_size.1) / 8) as i32;
+        let zoomed = self.view.zoom.is_some();
+        match key {
+            Key::Left if zoomed => self.pan(step, 0),
+            Key::Right if zoomed => self.pan(-step, 0),
+            Key::Up if zoomed => self.pan(0, step),
+            Key::Down if zoomed => self.pan(0, -step),
+            Key::Left => self.run(Cmd::Prev),
+            Key::Right => self.run(Cmd::Next),
+            // Escape backs out of one thing at a time.
+            Key::Escape if self.view.selection.is_some() => self.view.selection = None,
+            Key::Escape if zoomed => self.run(Cmd::Fit),
+            Key::Escape if self.fullscreen() => self.run(Cmd::Fullscreen),
+            _ => return self.shortcut(key, ctrl, alt),
+        }
+        true
     }
 
     pub(crate) fn view_event(&mut self, event: Event) -> bool {
@@ -134,18 +294,29 @@ impl App {
                 self.view_size = (w.clamp(1, 16384), h.clamp(1, 16384));
                 true
             }
+            Event::Zoom { x, y, amount } => {
+                let notches = f64::from(amount) / 120.0;
+                self.zoom_about(x.into(), y.into(), 1.2f64.powf(notches));
+                true
+            }
+            Event::Pan { dx, dy } => {
+                self.pan(dx, dy);
+                true
+            }
             Event::Press { button, x, y } => match button {
                 Button::Left => {
+                    // The second click of a pair toggles full screen.
+                    if self.view.clicks.double((x / 8 + (y / 8) * 4096) as usize) {
+                        self.view.anchor = None;
+                        self.run(Cmd::Fullscreen);
+                        return true;
+                    }
                     self.view.anchor = self.image_point(x, y);
                     self.view.selection = None;
                     true
                 }
                 Button::Middle => {
-                    let at = self.image_point(x, y);
-                    if let (Some((px, py)), Some(p)) = (at, &self.picture) {
-                        let [r, g, b] = p.image.get(px.into(), py.into());
-                        self.say(format!("{px},{py} = {r},{g},{b} (#{r:02x}{g:02x}{b:02x})"));
-                    }
+                    self.view.drag = Some((x, y, false));
                     true
                 }
                 Button::Right => {
@@ -154,6 +325,16 @@ impl App {
                 }
             },
             Event::Move { x, y } => {
+                self.view.pointer = (x, y);
+                if let Some((lx, ly, moved)) = self.view.drag {
+                    let (dx, dy) = (x - lx, y - ly);
+                    if moved || dx.abs() > 3 || dy.abs() > 3 {
+                        self.pan(dx, dy);
+                        self.view.drag = Some((x, y, true));
+                        return true;
+                    }
+                    return false;
+                }
                 let Some((ax, ay)) = self.view.anchor else {
                     return false;
                 };
@@ -179,7 +360,22 @@ impl App {
                 self.view.anchor = None;
                 true
             }
-            Event::Key { key, ctrl, alt } => self.shortcut(key, ctrl, alt),
+            Event::Release {
+                button: Button::Middle,
+                x,
+                y,
+            } => {
+                // A click without a drag reports the pixel, as XV does.
+                if let Some((_, _, false)) = self.view.drag.take() {
+                    let at = self.image_point(x, y);
+                    if let (Some((px, py)), Some(p)) = (at, &self.picture) {
+                        let [r, g, b] = p.image.get(px.into(), py.into());
+                        self.say(format!("{px},{py} = {r},{g},{b} (#{r:02x}{g:02x}{b:02x})"));
+                    }
+                }
+                true
+            }
+            Event::Key { key, ctrl, alt } => self.view_key(key, ctrl, alt),
             _ => false,
         }
     }

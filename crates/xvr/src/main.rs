@@ -17,7 +17,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window as WinitWindow, WindowId};
+use winit::window::{Fullscreen, Window as WinitWindow, WindowId};
 use xv_ui::{App, Button, Event, Key, Window};
 
 /// An image viewer in the style of John Bradley's XV. Wayland only.
@@ -54,7 +54,9 @@ fn expand(args: Vec<PathBuf>) -> Vec<PathBuf> {
                 .filter_map(|e| Some(e.ok()?.path()))
                 .filter(|p| p.is_file())
                 .collect();
-            inside.sort();
+            inside.retain(|p| xv_core::supported_extension(p));
+            inside
+                .sort_by(|a, b| xv_core::natural_order(&a.to_string_lossy(), &b.to_string_lossy()));
             out.extend(inside);
         } else {
             out.push(path);
@@ -89,6 +91,7 @@ struct Surface {
     wheel: f64,
     /// Until then the image window refuses sizes other than its own.
     insist_until: Instant,
+    fullscreen: bool,
 }
 
 struct Shell {
@@ -207,6 +210,7 @@ impl Shell {
             title,
             pointer: (0, 0),
             wheel: 0.0,
+            fullscreen: false,
             insist_until: Instant::now() + Duration::from_millis(700),
         })
     }
@@ -246,6 +250,16 @@ impl Shell {
         if let Some((w, h)) = self.app.take_resize() {
             self.resize_image(PhysicalSize::new(w, h));
         }
+        if let Some(s) = self.surfaces.get_mut(&Window::Image) {
+            let want = self.app.fullscreen();
+            if want != s.fullscreen {
+                s.fullscreen = want;
+                // Ignore odd sizes while the desktop changes things around.
+                s.insist_until = Instant::now() + Duration::from_millis(700);
+                s.window
+                    .set_fullscreen(want.then_some(Fullscreen::Borderless(None)));
+            }
+        }
         for (which, s) in &mut self.surfaces {
             let title = self.app.title(*which);
             if title != s.title {
@@ -269,6 +283,7 @@ impl Shell {
             return Ok(());
         };
         let k = self.pixel_scale(which, s_scale);
+        self.app.set_ui_scale(self.ui_scale(s_scale));
         let canvas = self.app.render(
             which,
             physical.width.div_ceil(k),
@@ -327,6 +342,26 @@ impl Shell {
                     ElementState::Released => Event::Release { button, x, y },
                 })
             }
+            // Over a picture the wheel zooms and a touchpad pans.
+            WindowEvent::MouseWheel { delta, .. } if which == Window::Image => {
+                let ctrl = self.modifiers.control_key();
+                match delta {
+                    MouseScrollDelta::LineDelta(_, dy) => Some(Event::Zoom {
+                        x,
+                        y,
+                        amount: (dy * 120.0) as i32,
+                    }),
+                    MouseScrollDelta::PixelDelta(p) if ctrl => Some(Event::Zoom {
+                        x,
+                        y,
+                        amount: (p.y * 4.0) as i32,
+                    }),
+                    MouseScrollDelta::PixelDelta(p) => Some(Event::Pan {
+                        dx: p.x as i32,
+                        dy: p.y as i32,
+                    }),
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 s.wheel -= match delta {
                     MouseScrollDelta::LineDelta(_, dy) => f64::from(dy) * 3.0,
@@ -364,6 +399,7 @@ fn key(k: &WinitKey) -> Option<Key> {
         WinitKey::Character(s) => Key::Char(s.chars().next()?),
         WinitKey::Named(n) => match n {
             NamedKey::Space => Key::Char(' '),
+            NamedKey::F11 => Key::Char('f'),
             NamedKey::Enter => Key::Enter,
             NamedKey::Escape => Key::Escape,
             NamedKey::Backspace => Key::Backspace,

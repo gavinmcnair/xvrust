@@ -80,6 +80,13 @@ pub enum Cmd {
     Print,
     NextPage,
     PrevPage,
+    /// Zoom by a factor of the given percentage about the window's centre.
+    Zoom(u32),
+    /// Fit the window again.
+    Fit,
+    /// One picture pixel to one screen pixel.
+    ActualSize,
+    Fullscreen,
     ToggleControls,
     Info,
     Browser,
@@ -109,6 +116,15 @@ pub(crate) struct Meta {
     pub height: u32,
     pub page: u32,
     pub pages: u32,
+}
+
+/// A rectangle in window coordinates, possibly larger than the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
 }
 
 /// The loaded picture and the copies needed to undo edits.
@@ -156,6 +172,8 @@ pub struct App {
     pub(crate) form: Form,
     pub(crate) grab: Option<Grab>,
     slides: Option<Slides>,
+    fullscreen: bool,
+    pub(crate) ui_scale: u32,
 }
 
 struct Slides {
@@ -198,12 +216,21 @@ impl App {
             form: Form::default(),
             grab: None,
             slides: None,
+            fullscreen: false,
+            ui_scale: 1,
         }
     }
 
     /// Load the first file that opens. Call once the screen size is known.
     pub fn start(&mut self) {
-        for i in 0..self.files.len() {
+        let named = self.files.first().cloned();
+        let single = self.files.len() == 1;
+        self.gather_folder();
+        let first = named
+            .filter(|_| single)
+            .and_then(|n| self.files.iter().position(|f| *f == n))
+            .unwrap_or(0);
+        for i in (first..self.files.len()).chain(0..first) {
             if self.select(i) {
                 return;
             }
@@ -234,15 +261,40 @@ impl App {
     /// The size of the image window before anything changes it, in UI pixels.
     pub const START_SIZE: (u32, u32) = STARTUP_SIZE;
 
-    /// Where the picture goes in an image window of size `w` by `h`.
-    pub(crate) fn placement(&self, w: u32, h: u32) -> Rect {
-        let full = Rect { x: 0, y: 0, w, h };
+    /// Where the whole picture goes in an image window of size `w` by `h`.
+    /// When zoomed in, parts of it lie outside the window.
+    pub(crate) fn placement(&self, w: u32, h: u32) -> Place {
+        let (ww, wh) = (i64::from(w), i64::from(h));
+        let full = Place {
+            x: 0,
+            y: 0,
+            w: ww,
+            h: wh,
+        };
         let Some(p) = &self.picture else { return full };
+        let (iw, ih) = (i64::from(p.image.width()), i64::from(p.image.height()));
+        if let Some(z) = self.view.zoom {
+            let size = |v: i64| ((v as f64 * z.scale).round() as i64).max(1);
+            let (pw, ph) = (size(iw), size(ih));
+            // Centre what fits; otherwise never leave a gap at an edge.
+            let start = |centre: f64, shown: i64, window: i64| {
+                if shown <= window {
+                    (window - shown) / 2
+                } else {
+                    let want = (window as f64 / 2.0 - centre * z.scale).round() as i64;
+                    want.clamp(window - shown, 0)
+                }
+            };
+            return Place {
+                x: start(z.cx, pw, ww),
+                y: start(z.cy, ph, wh),
+                w: pw,
+                h: ph,
+            };
+        }
         if self.fill {
             return full;
         }
-        let (iw, ih) = (u64::from(p.image.width()), u64::from(p.image.height()));
-        let (ww, wh) = (u64::from(w), u64::from(h));
         // Shrink what does not fit; never enlarge.
         let (pw, ph) = if iw <= ww && ih <= wh {
             (iw, ih)
@@ -251,13 +303,62 @@ impl App {
         } else {
             ((iw * wh / ih).max(1), wh)
         };
-        let (pw, ph) = (pw as u32, ph as u32);
-        Rect {
-            x: (w - pw) / 2,
-            y: (h - ph) / 2,
+        Place {
+            x: (ww - pw) / 2,
+            y: (wh - ph) / 2,
             w: pw,
             h: ph,
         }
+    }
+
+    pub fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Device pixels per interface pixel, for anything drawn over a picture.
+    pub fn set_ui_scale(&mut self, k: u32) {
+        self.ui_scale = k.clamp(1, 4);
+    }
+
+    /// With a single file named, step through everything beside it, as modern
+    /// viewers do.
+    fn gather_folder(&mut self) {
+        let [only] = self.files.as_slice() else {
+            return;
+        };
+        if !only.is_file() {
+            return;
+        }
+        let only = only.clone();
+        let folder = match only.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return;
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name())
+            .filter_map(|n| n.into_string().ok())
+            .filter(|n| !n.starts_with('.') && xv_core::supported_extension(Path::new(n)))
+            .collect();
+        names.sort_by(|a, b| xv_core::natural_order(a, b));
+        let mine = only.file_name();
+        if !names.iter().any(|n| Some(n.as_ref()) == mine) {
+            return;
+        }
+        self.files = names
+            .iter()
+            .map(|n| {
+                if Some(n.as_ref()) == mine {
+                    only.clone()
+                } else {
+                    only.with_file_name(n)
+                }
+            })
+            .collect();
     }
 
     pub fn is_open(&self, w: Window) -> bool {
@@ -391,6 +492,9 @@ impl App {
 
     pub(crate) fn hide(&mut self, w: Window) {
         self.open.remove(&w);
+        if w == Window::Image {
+            self.fullscreen = false;
+        }
         if self.popup.as_ref().is_some_and(|p| p.window == w) {
             self.popup = None;
         }
@@ -443,6 +547,7 @@ impl App {
             before_crop: None,
         });
         self.view.selection = None;
+        self.view.zoom = None;
         self.fill = false;
         self.show(Window::Image);
         // Views of the previous file would be misleading now.
@@ -543,6 +648,8 @@ impl App {
     }
 
     pub(crate) fn set_view_size(&mut self, w: u64, h: u64) {
+        self.view.zoom = None;
+        self.fullscreen = false;
         let (mut w, mut h) = (w.clamp(1, 16384), h.clamp(1, 16384));
         if w * h > MAX_VIEW_PIXELS {
             let k = (MAX_VIEW_PIXELS as f64 / (w * h) as f64).sqrt();
@@ -560,6 +667,7 @@ impl App {
             p.before_algorithms = p.before_algorithms.as_ref().map(&f);
             p.before_crop = p.before_crop.as_ref().map(&f);
             self.view.selection = None;
+            self.view.zoom = None;
             self.changed();
         }
     }
@@ -577,6 +685,7 @@ impl App {
         p.before_algorithms = p.before_algorithms.as_ref().and_then(|i| ops::crop(i, r));
         let (w, h) = (p.image.width(), p.image.height());
         self.view.selection = None;
+        self.view.zoom = None;
         self.fill = false;
         self.changed();
         self.say(format!("Cropped to {w}x{h}"));
@@ -595,7 +704,7 @@ impl App {
 
     fn scale_view(&mut self, num: u64, den: u64) {
         let shown = self.placement(self.view_size.0, self.view_size.1);
-        let (w, h) = (u64::from(shown.w), u64::from(shown.h));
+        let (w, h) = (shown.w as u64, shown.h as u64);
         self.set_view_size((w * num / den).max(1), (h * num / den).max(1));
     }
 
@@ -628,7 +737,7 @@ impl App {
             .as_ref()
             .map(|p| (u64::from(p.image.width()), u64::from(p.image.height())));
         let shown = self.placement(self.view_size.0, self.view_size.1);
-        let (vw, vh) = (u64::from(shown.w), u64::from(shown.h));
+        let (vw, vh) = (shown.w as u64, shown.h as u64);
         let (sw, sh) = (u64::from(self.screen.0), u64::from(self.screen.1));
         match cmd {
             Cmd::Next => self.step(true),
@@ -734,6 +843,20 @@ impl App {
             Cmd::Print => self.print(),
             Cmd::NextPage => self.turn_page(1),
             Cmd::PrevPage => self.turn_page(-1),
+            Cmd::Zoom(percent) => {
+                let (w, h) = self.view_size;
+                self.zoom_about(
+                    i64::from(w / 2),
+                    i64::from(h / 2),
+                    f64::from(percent) / 100.0,
+                );
+            }
+            Cmd::Fit => {
+                self.view.zoom = None;
+                self.fill = false;
+            }
+            Cmd::ActualSize => self.zoom_to(1.0),
+            Cmd::Fullscreen => self.fullscreen = !self.fullscreen,
             Cmd::UndoAll => {
                 if let Some(p) = &mut self.picture {
                     if let Some(original) = p.before_algorithms.take() {
@@ -790,6 +913,8 @@ impl App {
                 "^l  ^s  ^v : load, save, visual schnauzer",
                 "Alt-8 : 8/24 bit    q : quit",
                 "PgUp PgDn : pages    e : color editor",
+                "wheel + - : zoom    z : fit    1 : 1:1",
+                "f : full screen    arrows : pan / browse",
                 "Alt-c x v d : copy, cut, paste, clear",
                 "S  P  A : set size, pad, annotate",
                 "^c  ^t  ^g  ^p : comments, text, grab, print",
@@ -853,6 +978,11 @@ impl App {
                 'i' => Cmd::Info,
                 '?' => Cmd::ToggleControls,
                 'e' => Cmd::ColorEditor,
+                '+' | '=' => Cmd::Zoom(125),
+                '-' => Cmd::Zoom(80),
+                'z' | '0' => Cmd::Fit,
+                '1' => Cmd::ActualSize,
+                'f' => Cmd::Fullscreen,
                 'S' => Cmd::SetSize,
                 'P' => Cmd::Pad,
                 'A' => Cmd::Annotate,
