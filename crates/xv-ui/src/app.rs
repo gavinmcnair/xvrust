@@ -13,6 +13,7 @@ use crate::canvas::{Canvas, BG, FG, FONT};
 use crate::controls::Controls;
 use crate::files::Files;
 use crate::loader::{Loader, Outcome};
+use crate::sidebar::Sidebar;
 use crate::system::Grab;
 use crate::thumbs::Thumbs;
 use crate::tools::{Form, Tool};
@@ -92,6 +93,7 @@ pub enum Cmd {
     Fullscreen,
     /// Stop the window following the size of each picture.
     KeepSize,
+    Sidebar,
     ToggleControls,
     Info,
     Browser,
@@ -183,6 +185,9 @@ pub struct App {
     /// Absent in tests and tools, where loading is immediate.
     loader: Option<Loader>,
     pub(crate) thumbs: Thumbs,
+    pub(crate) sidebar: Sidebar,
+    /// The file list is one folder, gathered for browsing.
+    folder_list: bool,
     /// The file being waited for.
     pending: Option<Pending>,
 }
@@ -242,6 +247,8 @@ impl App {
             ui_scale: 1,
             loader: None,
             thumbs: Thumbs::default(),
+            sidebar: Sidebar::default(),
+            folder_list: false,
             pending: None,
         }
     }
@@ -289,6 +296,16 @@ impl App {
     /// Where the whole picture goes in an image window of size `w` by `h`.
     /// When zoomed in, parts of it lie outside the window.
     pub(crate) fn placement(&self, w: u32, h: u32) -> Place {
+        let side = self.sidebar_width().min(w.saturating_sub(1));
+        let area = self.place_in(w - side, h);
+        Place {
+            x: area.x + i64::from(side),
+            ..area
+        }
+    }
+
+    /// The same, for a picture area of size `w` by `h`.
+    fn place_in(&self, w: u32, h: u32) -> Place {
         let (ww, wh) = (i64::from(w), i64::from(h));
         let full = Place {
             x: 0,
@@ -379,6 +396,7 @@ impl App {
         if !names.iter().any(|n| Some(n.as_ref()) == mine) {
             return;
         }
+        self.folder_list = true;
         self.files = names
             .iter()
             .map(|n| {
@@ -746,9 +764,22 @@ impl App {
         }
     }
 
-    /// Add `path` to the list (if new) and show it.
+    /// Show `path`, adding it to the list if new. A file from another folder
+    /// replaces a browsed folder's list with its own.
     pub(crate) fn open_path(&mut self, path: &Path) -> bool {
         let found = self.files.iter().position(|f| f == path);
+        if found.is_none() && (self.folder_list || self.files.is_empty()) && path.is_file() {
+            let before = std::mem::replace(&mut self.files, vec![path.to_path_buf()]);
+            self.pending = None;
+            self.gather_folder();
+            let at = self.files.iter().position(|f| f == path).unwrap_or(0);
+            self.current = None;
+            if self.select(at) {
+                return true;
+            }
+            self.files = before;
+            return false;
+        }
         let i = found.unwrap_or_else(|| {
             self.files.push(path.to_path_buf());
             self.files.len() - 1
@@ -779,8 +810,9 @@ impl App {
 
     /// Give the window the picture's own size, shrunk to suit the screen, so
     /// there is no border around it. XV's "Normal", applied to each picture.
-    fn fit_window_to_picture(&mut self) {
-        if self.keep_size || self.fullscreen {
+    pub(crate) fn fit_window_to_picture(&mut self) {
+        // With the sidebar open the window stays put, as Preview's does.
+        if self.keep_size || self.fullscreen || self.sidebar.open {
             self.fill = false;
             return;
         }
@@ -1011,6 +1043,7 @@ impl App {
             }
             Cmd::ActualSize => self.zoom_to(1.0),
             Cmd::Fullscreen => self.fullscreen = !self.fullscreen,
+            Cmd::Sidebar => self.toggle_sidebar(),
             Cmd::KeepSize => {
                 self.keep_size = !self.keep_size;
                 if !self.keep_size {
@@ -1075,7 +1108,7 @@ impl App {
                 "PgUp PgDn : pages    e : color editor",
                 "wheel + - : zoom    z : fit    1 : 1:1",
                 "f : full screen    arrows : pan / browse",
-                "w : keep window size",
+                "w : keep window size    b : sidebar",
                 "Alt-c x v d : copy, cut, paste, clear",
                 "S  P  A : set size, pad, annotate",
                 "^c  ^t  ^g  ^p : comments, text, grab, print",
@@ -1145,6 +1178,7 @@ impl App {
                 '1' => Cmd::ActualSize,
                 'f' => Cmd::Fullscreen,
                 'w' => Cmd::KeepSize,
+                'b' => Cmd::Sidebar,
                 'S' => Cmd::SetSize,
                 'P' => Cmd::Pad,
                 'A' => Cmd::Annotate,

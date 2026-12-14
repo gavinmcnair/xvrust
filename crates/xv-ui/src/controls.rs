@@ -221,6 +221,10 @@ impl App {
             ],
             5 => vec![
                 item("Visual Schnauzer", "^v", Cmd::Browser),
+                check(
+                    item("Thumbnail Sidebar", "b", Cmd::Sidebar),
+                    self.sidebar.open,
+                ),
                 item("Color Editor", "e", Cmd::ColorEditor),
                 item("Image Info", "i", Cmd::Info),
                 item("Image Comments", "^c", Cmd::Comments),

@@ -135,6 +135,15 @@ impl Canvas {
         }
     }
 
+    /// Copy `other` to the top left corner, `k` times its size.
+    pub fn enlarged(&mut self, other: &Canvas, k: i32) {
+        for y in 0..other.h {
+            for x in 0..other.w {
+                self.fill(x * k, y * k, k, k, other.buf[(y * other.w + x) as usize]);
+            }
+        }
+    }
+
     /// Show `image` centred at `centre`, within `space`, at full resolution.
     pub fn sharp(&mut self, centre: (i32, i32), space: (i32, i32), image: Arc<Image>) {
         self.sharp.push(Sharp {

@@ -585,3 +585,51 @@ fn a_file_changed_on_disk_is_read_again() {
     key(&mut app, Window::Image, Key::Char('n'));
     assert_eq!(resized(&mut app), (7, 9));
 }
+
+#[test]
+fn the_sidebar_browses_without_moving_the_window() {
+    let f = Fixture::new("side");
+    let mut app = f.app();
+    window_is(&mut app, 40, 30);
+    key(&mut app, Window::Image, Key::Char('b'));
+    let (w, h) = resized(&mut app);
+    assert!(w >= 1152 && h >= 648, "room to browse: {w}x{h}");
+    app.render(Window::Image, w, h);
+    settle(&mut app);
+    app.render(Window::Image, w, h);
+    // The third row of the column.
+    click(&mut app, Window::Image, 50, 200);
+    assert_eq!(app.title(Window::Image), "xv 2.png");
+    key(&mut app, Window::Image, Key::Up);
+    assert_eq!(app.title(Window::Image), "xv 1.png");
+    assert_eq!(app.take_resize(), None, "the window stays put");
+    key(&mut app, Window::Image, Key::Char('b'));
+    assert_eq!(resized(&mut app), (30, 50));
+}
+
+#[test]
+fn loading_from_another_folder_brings_that_folder() {
+    let there = Fixture::new("there");
+    let here = Fixture::new("here");
+    let mut app = App::new(vec![here.files[2].clone()]);
+    app.start();
+    let (ctrl, alt) = (true, false);
+    app.handle(
+        Window::Image,
+        Event::Key {
+            key: Key::Char('l'),
+            ctrl,
+            alt,
+        },
+    );
+    app.render(Window::Files, 350, 400);
+    for c in there.files[1].to_str().unwrap().chars() {
+        key(&mut app, Window::Files, Key::Char(c));
+    }
+    key(&mut app, Window::Files, Key::Enter);
+    assert_eq!(app.title(Window::Image), "xv 1.png");
+    // The neighbours are now the new folder's.
+    std::fs::remove_dir_all(&here.dir).unwrap();
+    key(&mut app, Window::Image, Key::Right);
+    assert_eq!(app.title(Window::Image), "xv 2.png");
+}

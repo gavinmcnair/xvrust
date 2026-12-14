@@ -27,21 +27,27 @@ builds, and decoders are memory-safe Rust with size limits.
 
 ## Using it
 
-The picture window keeps its size; whatever you load is fitted inside it
-(shrunk if need be, never enlarged). Drag a border to resize it, or use the size
-commands (`n`, `m`, `<`, `>`, `S`). Closing it leaves the controls open.
+Name one file and the arrows walk its whole folder. Neighbouring pictures are
+decoded ahead, so stepping through is immediate. Each picture opens with the
+window at its own size (shrunk to suit the screen); `w` keeps the window fixed.
 
 | | |
 |---|---|
 | right-click, `?` | controls window |
+| Left, Right, space, backspace | next, previous file |
+| `b` | thumbnail sidebar (Up and Down walk it) |
+| Ctrl-`v` | visual schnauzer: the folder as thumbnails |
+| wheel, `+` `-` | zoom about the pointer |
+| touchpad, middle drag, arrows | pan when zoomed |
+| `z` `1` | fit, one picture pixel per screen pixel |
+| `f`, double-click | full screen |
 | left drag | select a rectangle (crop, copy, clear, rotate, algorithms) |
 | middle-click | pixel value |
-| space, backspace | next, previous file |
 | PageUp, PageDown | pages of a PDF or TIFF, frames of a GIF |
 | `c` `u` `C` | crop, uncrop, autocrop |
 | Alt-`c` `x` `v` `d` | copy, cut, paste, clear |
 | `e` `S` `P` `A` | colour editor, set size, pad, annotate |
-| Ctrl-`l` `s` `v` | load, save, visual schnauzer |
+| Ctrl-`l` `s` | load, save |
 | Ctrl-`c` `t` `g` `p` | comments, text/hex view, grab, print |
 
 Slideshow: `xvr --wait 5 [--wrap] [--random] DIR`.

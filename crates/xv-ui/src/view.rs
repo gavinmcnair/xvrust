@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use xv_core::{ops, resample, Filter, Image, Rect, Region};
 
 use crate::app::{App, Cmd, Display, Place};
-use crate::canvas::{Area, Canvas, BG, FG, FONT, MONO, WHITE};
+use crate::canvas::{Area, Canvas, BG, FG, FONT, LO, MONO, WHITE};
 use crate::files::Clicks;
 use crate::original_art;
 use crate::{Button, Event, Key};
@@ -79,14 +79,14 @@ fn draw_startup(c: &mut Canvas) {
 }
 
 /// A small raised label, as XV draws them, at `ui` times its natural size.
-fn badge(c: &mut Canvas, text: &str, ui: i32) {
+fn badge(c: &mut Canvas, text: &str, ui: i32, inset: i32) {
     let (w, h) = (FONT.width(text) + 16, FONT.height() + 8);
     let mut b = Canvas::new(w as u32, h as u32);
     b.fill(0, 0, w, h, BG);
     b.rect(0, 0, w - 1, h - 1, FG);
     b.bevel(1, 1, w - 3, h - 3, 2, true);
     b.text(8, 4 + FONT.ascent, text);
-    let (left, top) = (6 * ui, c.height() - (h + 6) * ui);
+    let (left, top) = (inset + 6 * ui, c.height() - (h + 6) * ui);
     for y in 0..h {
         for x in 0..w {
             let ink = b.pixels()[(y * w + x) as usize];
@@ -101,14 +101,16 @@ impl App {
         if self.picture.is_none() {
             draw_startup(c);
             if let Some(name) = self.loading() {
-                badge(c, &format!("Loading {name}..."), self.ui_scale as i32);
+                badge(c, &format!("Loading {name}..."), self.ui_scale as i32, 0);
             }
             return;
         }
         let at = self.placement(w as u32, h as u32);
-        c.fill(0, 0, w, h, FG);
+        let side = self.sidebar_width() as i32;
+        // Browsing leaves space around pictures; black would look like a fault.
+        c.fill(0, 0, w, h, if side > 0 { LO } else { FG });
         // Only what the window shows is ever drawn.
-        let left = at.x.max(0);
+        let left = at.x.max(side.into());
         let top = at.y.max(0);
         let right = (at.x + at.w).min(i64::from(w));
         let bottom = (at.y + at.h).min(i64::from(h));
@@ -119,11 +121,13 @@ impl App {
             }
         }
         self.draw_selection(c, at);
+        self.draw_sidebar(c);
         if let Some(name) = self.loading() {
-            badge(c, &format!("Loading {name}..."), self.ui_scale as i32);
+            let text = format!("Loading {name}...");
+            badge(c, &text, self.ui_scale as i32, side);
         } else if let Some(z) = self.view.zoom {
             let text = format!("{:.0}%", z.scale * 100.0);
-            badge(c, &text, self.ui_scale as i32);
+            badge(c, &text, self.ui_scale as i32, side);
         }
     }
 
@@ -211,10 +215,11 @@ impl App {
         let (w, h) = self.view_size;
         let at = self.placement(w, h);
         let scale = at.w as f64 / f64::from(p.image.width());
+        let side = self.sidebar_width();
         let centre = |window: u32, start: i64| (f64::from(window) / 2.0 - start as f64) / scale;
         Some(Zoom {
             scale,
-            cx: centre(w, at.x),
+            cx: centre(w.saturating_sub(side), at.x - i64::from(side)),
             cy: centre(h, at.y),
         })
     }
@@ -223,6 +228,7 @@ impl App {
     fn fit_scale(&self) -> f64 {
         let Some(p) = &self.picture else { return 1.0 };
         let (w, h) = self.view_size;
+        let w = w.saturating_sub(self.sidebar_width());
         (f64::from(w) / f64::from(p.image.width()))
             .min(f64::from(h) / f64::from(p.image.height()))
             .min(1.0)
@@ -234,7 +240,8 @@ impl App {
             return;
         };
         let (w, h) = self.view_size;
-        let dx = x as f64 - f64::from(w) / 2.0;
+        let side = self.sidebar_width();
+        let dx = x as f64 - f64::from(w + side) / 2.0;
         let dy = y as f64 - f64::from(h) / 2.0;
         let fit = self.fit_scale();
         let scale = (old.scale * factor).min(MAX_ZOOM);
@@ -283,6 +290,9 @@ impl App {
             Key::Down if zoomed => self.pan(0, -step),
             Key::Left => self.run(Cmd::Prev),
             Key::Right => self.run(Cmd::Next),
+            // Up and down walk the sidebar's column.
+            Key::Up if self.sidebar.open => self.run(Cmd::Prev),
+            Key::Down if self.sidebar.open => self.run(Cmd::Next),
             // Escape backs out of one thing at a time.
             Key::Escape if self.view.selection.is_some() => self.view.selection = None,
             Key::Escape if zoomed => self.run(Cmd::Fit),
@@ -297,6 +307,25 @@ impl App {
             // The compositor decides the final size; the picture follows it.
             Event::Resize { w, h } => {
                 self.view_size = (w.clamp(1, 16384), h.clamp(1, 16384));
+                true
+            }
+            // The wheel over the sidebar scrolls it.
+            Event::Zoom { x, amount, .. } if x < self.sidebar_width() as i32 => {
+                self.scroll_sidebar((-amount / 2).into());
+                true
+            }
+            Event::Pan { dy, .. } if self.view.pointer.0 < self.sidebar_width() as i32 => {
+                self.scroll_sidebar((-dy / self.ui_scale.max(1) as i32).into());
+                true
+            }
+            Event::Press {
+                button: Button::Left,
+                x,
+                y,
+            } if x < self.sidebar_width() as i32 => {
+                if let Some(i) = self.sidebar_hit(y) {
+                    self.select(i);
+                }
                 true
             }
             Event::Zoom { x, y, amount } => {
