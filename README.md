@@ -25,6 +25,11 @@ builds, and decoders are memory-safe Rust with size limits.
     cargo clippy --all-targets -- -D warnings
     cargo run -p xv-ui --example screenshots -- shots image.png   # no display needed
 
+## Installing
+
+`packaging/install.sh` installs `xvr` with a menu entry and icon for your user,
+so a file manager can offer it for pictures. It does not change any defaults.
+
 ## Using it
 
 Name one file and the arrows walk its whole folder. Neighbouring pictures are
