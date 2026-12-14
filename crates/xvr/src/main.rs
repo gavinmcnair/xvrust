@@ -3,6 +3,8 @@
 //! It owns the windows, turns compositor events into UI events and copies the
 //! UI's pixel buffers to the screen. All behaviour lives in `xv-ui`.
 
+mod guard;
+
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use guard::{near, SizeGuard};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -78,11 +81,6 @@ fn app_id(which: Window) -> &'static str {
     }
 }
 
-/// Equal but for rounding between logical and device pixels.
-fn near(a: PhysicalSize<u32>, b: PhysicalSize<u32>) -> bool {
-    a.width.abs_diff(b.width) <= 2 && a.height.abs_diff(b.height) <= 2
-}
-
 struct Surface {
     window: Rc<WinitWindow>,
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<WinitWindow>>,
@@ -104,8 +102,8 @@ struct Shell {
     scale: Option<u32>,
     /// The image window's size once a command or the user has set one.
     held: Option<PhysicalSize<u32>>,
-    /// Sizes the desktop may still try to push back onto the image window.
-    refused: Vec<PhysicalSize<u32>>,
+    /// Tells a border drag from the desktop pushing a remembered size.
+    guard: SizeGuard,
     error: Option<anyhow::Error>,
 }
 
@@ -142,28 +140,26 @@ impl Shell {
         }
     }
 
-    /// Handle the image window being given a size. Desktops that remember
-    /// geometry send the remembered size again on every focus change, so a
-    /// size refused once is refused from then on. Returns false if refused.
+    /// Handle the image window being given a size. Returns false if refused.
     fn accept_size(&mut self, size: PhysicalSize<u32>) -> bool {
         let Some(s) = self.surfaces.get(&Window::Image) else {
             return true;
         };
         let window = s.window.clone();
-        let wanted = self.wanted_size(Window::Image, window.scale_factor());
-        if near(size, wanted) || window.is_maximized() || window.fullscreen().is_some() {
+        if window.is_maximized() || window.fullscreen().is_some() {
             return true;
         }
-        let stale = self.refused.iter().any(|r| near(*r, size));
-        if stale || Instant::now() < s.insist_until {
-            if !stale {
-                self.refused.push(size);
-            }
+        let wanted = self.wanted_size(Window::Image, window.scale_factor());
+        let now = Instant::now();
+        let insisting = now < s.insist_until;
+        if !self.guard.accept(size, wanted, insisting, now) {
             let _ = window.request_inner_size(wanted);
             return false;
         }
-        // The user resized it.
-        self.held = Some(size);
+        if !near(size, wanted) {
+            // The user resized it.
+            self.held = Some(size);
+        }
         true
     }
 
@@ -180,14 +176,7 @@ impl Shell {
             return;
         }
         let old = self.wanted_size(Window::Image, window.scale_factor());
-        self.refused.retain(|r| !near(*r, size));
-        if !near(old, size) {
-            self.refused.push(old);
-            // Only recent sizes can still be in the desktop's memory.
-            if self.refused.len() > 32 {
-                self.refused.remove(0);
-            }
-        }
+        self.guard.moved(old, size);
         self.held = Some(size);
         // A `Some` answer means the size changed at once, with no event.
         let _ = window.request_inner_size(size);
@@ -480,6 +469,11 @@ impl ApplicationHandler for Shell {
             other => {
                 if let WindowEvent::Resized(size) = other {
                     if which == Window::Image && !self.accept_size(size) {
+                        // Show the size we are keeping; see `sync`.
+                        if let Err(e) = self.redraw(which) {
+                            self.error = Some(e);
+                            el.exit();
+                        }
                         return;
                     }
                 }
@@ -541,7 +535,7 @@ fn main() -> Result<()> {
         started: false,
         scale: args.scale,
         held: None,
-        refused: Vec::new(),
+        guard: SizeGuard::default(),
         error: None,
     };
     event_loop.run_app(&mut shell)?;
