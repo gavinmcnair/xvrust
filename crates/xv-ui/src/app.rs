@@ -128,6 +128,8 @@ pub(crate) struct Meta {
     pub height: u32,
     pub page: u32,
     pub pages: u32,
+    /// What the camera recorded, for photographs.
+    pub details: Vec<(&'static str, String)>,
 }
 
 type Remove = fn(&Path) -> Result<(), String>;
@@ -490,7 +492,7 @@ impl App {
             Window::Image => (STARTUP_SIZE, (1, 1)),
             Window::Controls => ((440, 348), (440, 332)),
             Window::Files => ((350, 400), (330, 300)),
-            Window::Info => ((500, 270), (500, 270)),
+            Window::Info => ((500, 360), (500, 360)),
             Window::Browser => ((640, 480), (340, 240)),
             Window::Tool => ((480, 380), (360, 300)),
         }
@@ -716,6 +718,9 @@ impl App {
             self.adjust = Adjust::default();
         }
         self.present(&loaded);
+        if let Some(picture) = &mut self.picture {
+            picture.meta.details = xv_core::photo_details(&self.files[i]);
+        }
         if matches!(loaded.format, "GIF" | "PNG" | "WebP") {
             let path = self.files[i].clone();
             self.player = Some(Player::open(path, loaded.image.clone()));
@@ -768,6 +773,7 @@ impl App {
                 height: h,
                 page: loaded.page,
                 pages: loaded.pages,
+                details: Vec::new(),
             },
             image: loaded.image.clone(),
             before_algorithms: None,

@@ -66,6 +66,9 @@ impl App {
                     "24-bit mode".into()
                 },
             ));
+            for (label, value) in &m.details {
+                rows.push((label, value.clone()));
+            }
         }
 
         let h = c.height();
