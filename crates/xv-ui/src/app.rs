@@ -89,6 +89,8 @@ pub enum Cmd {
     /// One picture pixel to one screen pixel.
     ActualSize,
     Fullscreen,
+    /// Stop the window following the size of each picture.
+    KeepSize,
     ToggleControls,
     Info,
     Browser,
@@ -175,6 +177,7 @@ pub struct App {
     pub(crate) grab: Option<Grab>,
     slides: Option<Slides>,
     fullscreen: bool,
+    pub(crate) keep_size: bool,
     pub(crate) ui_scale: u32,
     /// Absent in tests and tools, where loading is immediate.
     loader: Option<Loader>,
@@ -233,6 +236,7 @@ impl App {
             grab: None,
             slides: None,
             fullscreen: false,
+            keep_size: false,
             ui_scale: 1,
             loader: None,
             pending: None,
@@ -321,6 +325,11 @@ impl App {
         } else {
             ((iw * wh / ih).max(1), wh)
         };
+        // Window sizes pass through logical units and can come back a pixel
+        // or two out, which must not show as a thin border.
+        if (0..=2).contains(&(ww - pw)) && (0..=2).contains(&(wh - ph)) {
+            return full;
+        }
         Place {
             x: (ww - pw) / 2,
             y: (wh - ph) / 2,
@@ -555,10 +564,10 @@ impl App {
             return self.arrive(i, outcome);
         };
         // The wanted file first, then what is likely to be wanted next.
-        let ahead: [isize; 4] = if forward == Some(false) {
-            [0, -1, -2, 1]
+        let ahead: [isize; 6] = if forward == Some(false) {
+            [0, -1, -2, -3, -4, 1]
         } else {
-            [0, 1, 2, -1]
+            [0, 1, 2, 3, 4, -1]
         };
         loader.want(
             ahead
@@ -655,8 +664,8 @@ impl App {
         });
         self.view.selection = None;
         self.view.zoom = None;
-        self.fill = false;
         self.show(Window::Image);
+        self.fit_window_to_picture();
         // Views of the previous file would be misleading now.
         self.refresh_tool();
         self.changed();
@@ -702,11 +711,11 @@ impl App {
             let resized = (new.width(), new.height()) != (p.image.width(), p.image.height());
             let old = std::mem::replace(&mut p.image, Arc::new(new));
             p.before_algorithms.get_or_insert(old);
+            self.changed();
             if resized {
                 self.view.selection = None;
-                self.fill = false;
+                self.fit_window_to_picture();
             }
-            self.changed();
         }
     }
 
@@ -768,6 +777,31 @@ impl App {
         self.resize = Some(self.view_size);
     }
 
+    /// Give the window the picture's own size, shrunk to suit the screen, so
+    /// there is no border around it. XV's "Normal", applied to each picture.
+    fn fit_window_to_picture(&mut self) {
+        if self.keep_size || self.fullscreen {
+            self.fill = false;
+            return;
+        }
+        let Some(p) = &self.picture else { return };
+        let (w, h) = (u64::from(p.image.width()), u64::from(p.image.height()));
+        let (sw, sh) = (
+            u64::from(self.screen.0) * 4 / 5,
+            u64::from(self.screen.1) * 4 / 5,
+        );
+        let (w, h) = if w <= sw && h <= sh {
+            (w, h)
+        } else if w * sh > h * sw {
+            (sw, h * sw / w)
+        } else {
+            (w * sh / h, sh)
+        };
+        self.set_view_size(w, h);
+        // Keep the picture's proportions whatever the desktop grants.
+        self.fill = false;
+    }
+
     /// Apply a geometric change to the picture and its undo copies alike.
     fn transform(&mut self, f: impl Fn(&Image) -> Image) {
         if let Some(p) = &mut self.picture {
@@ -798,8 +832,8 @@ impl App {
         let (w, h) = (p.image.width(), p.image.height());
         self.view.selection = None;
         self.view.zoom = None;
-        self.fill = false;
         self.changed();
+        self.fit_window_to_picture();
         self.say(format!("Cropped to {w}x{h}"));
     }
 
@@ -879,8 +913,8 @@ impl App {
                         p.image = full;
                         p.before_algorithms = None;
                         self.view.selection = None;
-                        self.fill = false;
                         self.changed();
+                        self.fit_window_to_picture();
                     }
                 }
             }
@@ -891,7 +925,7 @@ impl App {
             }
             Cmd::RotateCw | Cmd::RotateCcw => {
                 self.transform(|i| ops::rotate(i, cmd == Cmd::RotateCw));
-                self.fill = false;
+                self.fit_window_to_picture();
             }
             Cmd::FlipH => self.transform(ops::flip_horizontal),
             Cmd::FlipV => self.transform(ops::flip_vertical),
@@ -977,6 +1011,12 @@ impl App {
             }
             Cmd::ActualSize => self.zoom_to(1.0),
             Cmd::Fullscreen => self.fullscreen = !self.fullscreen,
+            Cmd::KeepSize => {
+                self.keep_size = !self.keep_size;
+                if !self.keep_size {
+                    self.fit_window_to_picture();
+                }
+            }
             Cmd::UndoAll => {
                 if let Some(p) = &mut self.picture {
                     if let Some(original) = p.before_algorithms.take() {
@@ -1035,6 +1075,7 @@ impl App {
                 "PgUp PgDn : pages    e : color editor",
                 "wheel + - : zoom    z : fit    1 : 1:1",
                 "f : full screen    arrows : pan / browse",
+                "w : keep window size",
                 "Alt-c x v d : copy, cut, paste, clear",
                 "S  P  A : set size, pad, annotate",
                 "^c  ^t  ^g  ^p : comments, text, grab, print",
@@ -1103,6 +1144,7 @@ impl App {
                 'z' | '0' => Cmd::Fit,
                 '1' => Cmd::ActualSize,
                 'f' => Cmd::Fullscreen,
+                'w' => Cmd::KeepSize,
                 'S' => Cmd::SetSize,
                 'P' => Cmd::Pad,
                 'A' => Cmd::Annotate,

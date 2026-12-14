@@ -101,8 +101,9 @@ fn work(shared: &Shared) {
 impl Loader {
     pub(crate) fn new() -> Self {
         let shared = Arc::new(Shared::default());
-        // Two, so one slow file does not hold up the one wanted next.
-        for _ in 0..2 {
+        // Several, so reading ahead keeps pace with a held-down key.
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2);
+        for _ in 0..workers.clamp(2, 4) {
             let shared = shared.clone();
             std::thread::spawn(move || work(&shared));
         }

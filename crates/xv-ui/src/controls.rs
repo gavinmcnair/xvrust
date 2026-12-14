@@ -242,6 +242,8 @@ impl App {
                 item("Re-Aspect", "a", Cmd::ReAspect),
                 item("4x3", "4", Cmd::FourByThree),
                 item("Int. Expand", "I", Cmd::IntExpand),
+                separator(),
+                check(item("Keep Window Size", "w", Cmd::KeepSize), self.keep_size),
             ],
         }
     }

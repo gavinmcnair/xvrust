@@ -167,20 +167,36 @@ impl Shell {
         true
     }
 
-    /// Give the image window the size a command asked for.
+    /// Give the image window the size the application asked for.
     fn resize_image(&mut self, size: PhysicalSize<u32>) {
         let Some(s) = self.surfaces.get(&Window::Image) else {
             return;
         };
         let window = s.window.clone();
+        // A maximised window keeps its size; the picture is fitted into it.
+        if window.is_maximized() || window.fullscreen().is_some() {
+            let actual = window.inner_size();
+            self.tell_size(actual);
+            return;
+        }
         let old = self.wanted_size(Window::Image, window.scale_factor());
         self.refused.retain(|r| !near(*r, size));
         if !near(old, size) {
             self.refused.push(old);
+            // Only recent sizes can still be in the desktop's memory.
+            if self.refused.len() > 32 {
+                self.refused.remove(0);
+            }
         }
         self.held = Some(size);
         // A `Some` answer means the size changed at once, with no event.
         let _ = window.request_inner_size(size);
+        self.tell_size(size);
+    }
+
+    fn tell_size(&mut self, size: PhysicalSize<u32>) {
+        let (w, h) = (size.width, size.height);
+        self.app.handle(Window::Image, Event::Resize { w, h });
     }
 
     fn create(&self, el: &ActiveEventLoop, which: Window) -> Result<Surface> {

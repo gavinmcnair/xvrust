@@ -84,20 +84,43 @@ fn drag(app: &mut App, from: (i32, i32), to: (i32, i32)) {
 }
 
 #[test]
-fn loading_never_resizes_the_window() {
+fn the_window_takes_each_pictures_size() {
     let f = Fixture::new("nav");
     let mut app = f.app();
-    window_is(&mut app, 200, 150);
-    assert_eq!(app.title(Window::Image), "xv 0.png");
-    for _ in 0..3 {
-        key(&mut app, Window::Image, Key::Char(' '));
-    }
-    assert_eq!(app.title(Window::Image), "xv 2.png");
-    key(&mut app, Window::Image, Key::Backspace);
-    assert_eq!(app.title(Window::Image), "xv 1.png");
-    key(&mut app, Window::Image, Key::Char('?'));
+    key(&mut app, Window::Image, Key::Char(' '));
+    assert_eq!(resized(&mut app), (30, 50));
     key(&mut app, Window::Image, Key::Char('t'));
+    assert_eq!(resized(&mut app), (50, 30));
+    // Opening the controls changes nothing.
+    key(&mut app, Window::Image, Key::Char('?'));
     assert_eq!(app.take_resize(), None);
+    // Too big for the screen: shrunk, with the same shape.
+    let wide = f.dir.join("wide.png");
+    xv_core::save(
+        &Image::filled(400, 200, [9; 3]),
+        &wide,
+        SaveFormat::Png,
+        false,
+    )
+    .unwrap();
+    let mut app = App::new(vec![wide]);
+    app.set_screen_size(100, 100);
+    app.start();
+    assert_eq!(resized(&mut app), (80, 40));
+}
+
+#[test]
+fn the_window_size_can_be_kept() {
+    let f = Fixture::new("keep");
+    let mut app = f.app();
+    window_is(&mut app, 200, 150);
+    key(&mut app, Window::Image, Key::Char('w'));
+    key(&mut app, Window::Image, Key::Char(' '));
+    assert_eq!(app.title(Window::Image), "xv 1.png");
+    assert_eq!(app.take_resize(), None);
+    // Turning it off again fits the window to the picture at once.
+    key(&mut app, Window::Image, Key::Char('w'));
+    assert_eq!(resized(&mut app), (30, 50));
 }
 
 #[test]
@@ -108,7 +131,6 @@ fn zoom_rotate_and_drag_to_crop() {
     key(&mut app, Window::Image, Key::Char('>'));
     assert_eq!(resized(&mut app), (80, 60));
     key(&mut app, Window::Image, Key::Char('t'));
-    key(&mut app, Window::Image, Key::Char('n'));
     assert_eq!(resized(&mut app), (30, 40));
 
     drag(&mut app, (5, 5), (14, 24));
@@ -116,11 +138,8 @@ fn zoom_rotate_and_drag_to_crop() {
     let drawn = app.render(Window::Image, 30, 40);
     assert_eq!(drawn.pixels()[5 * 30 + 5], 0);
     key(&mut app, Window::Image, Key::Char('c'));
-    assert_eq!(app.take_resize(), None, "cropping keeps the window");
-    key(&mut app, Window::Image, Key::Char('n'));
     assert_eq!(resized(&mut app), (10, 20));
     key(&mut app, Window::Image, Key::Char('u'));
-    key(&mut app, Window::Image, Key::Char('n'));
     assert_eq!(resized(&mut app), (30, 40));
 }
 
