@@ -53,7 +53,7 @@ fn grab_screen(region: bool) -> Result<Image, String> {
         return Err("The compositor did not allow the grab.".into());
     }
     xv_core::load(&out)
-        .map(|l| l.image)
+        .map(|l| (*l.image).clone())
         .map_err(|e| e.to_string())
 }
 

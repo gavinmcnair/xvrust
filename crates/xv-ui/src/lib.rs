@@ -8,6 +8,7 @@ pub mod canvas;
 mod controls;
 mod files;
 mod info;
+mod loader;
 mod original_art;
 mod system;
 mod tools;

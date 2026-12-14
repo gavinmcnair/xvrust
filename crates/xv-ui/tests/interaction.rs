@@ -502,3 +502,67 @@ fn zooming_out_stops_at_fit_and_escape_leaves_full_screen() {
     app.handle(Window::Image, Event::Close);
     assert!(!app.fullscreen());
 }
+
+/// Wait for background work, as the shell's event loop does.
+fn settle(app: &mut App) {
+    for _ in 0..2000 {
+        app.tick();
+        if !app.busy() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("background work never finished");
+}
+
+#[test]
+fn background_loading_skims_and_skips_bad_files() {
+    let f = Fixture::new("async");
+    let bad = f.dir.join("bad.png");
+    std::fs::write(&bad, b"not an image").unwrap();
+    let mut files = vec![bad.clone()];
+    files.extend([
+        f.files[0].clone(),
+        bad,
+        f.files[1].clone(),
+        f.files[2].clone(),
+    ]);
+    let mut app = App::new(files);
+    app.background_loading();
+    app.start();
+    settle(&mut app);
+    assert_eq!(app.title(Window::Image), "xv 0.png");
+    // The unreadable file between is stepped over in both directions.
+    key(&mut app, Window::Image, Key::Char(' '));
+    settle(&mut app);
+    assert_eq!(app.title(Window::Image), "xv 1.png");
+    key(&mut app, Window::Image, Key::Backspace);
+    settle(&mut app);
+    assert_eq!(app.title(Window::Image), "xv 0.png");
+    // Keys pressed faster than decoding still count.
+    for _ in 0..3 {
+        key(&mut app, Window::Image, Key::Char(' '));
+    }
+    settle(&mut app);
+    assert_eq!(app.title(Window::Image), "xv 2.png");
+}
+
+#[test]
+fn a_file_changed_on_disk_is_read_again() {
+    let f = Fixture::new("changed");
+    let mut app = f.app();
+    app.background_loading();
+    key(&mut app, Window::Image, Key::Right);
+    settle(&mut app);
+    xv_core::save(
+        &Image::filled(7, 9, [255; 3]),
+        &f.files[0],
+        SaveFormat::Png,
+        false,
+    )
+    .unwrap();
+    key(&mut app, Window::Image, Key::Left);
+    settle(&mut app);
+    key(&mut app, Window::Image, Key::Char('n'));
+    assert_eq!(resized(&mut app), (7, 9));
+}

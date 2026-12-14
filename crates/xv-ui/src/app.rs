@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xv_core::ops::{self, Adjust, Algorithm};
@@ -11,6 +12,7 @@ use crate::browser::Browser;
 use crate::canvas::{Canvas, BG, FG, FONT};
 use crate::controls::Controls;
 use crate::files::Files;
+use crate::loader::{Loader, Outcome};
 use crate::system::Grab;
 use crate::tools::{Form, Tool};
 use crate::view::View;
@@ -129,9 +131,9 @@ pub(crate) struct Place {
 
 /// The loaded picture and the copies needed to undo edits.
 pub(crate) struct Picture {
-    pub image: Image,
-    before_algorithms: Option<Image>,
-    before_crop: Option<Image>,
+    pub image: Arc<Image>,
+    before_algorithms: Option<Arc<Image>>,
+    before_crop: Option<Arc<Image>>,
     pub meta: Meta,
 }
 
@@ -174,6 +176,20 @@ pub struct App {
     slides: Option<Slides>,
     fullscreen: bool,
     pub(crate) ui_scale: u32,
+    /// Absent in tests and tools, where loading is immediate.
+    loader: Option<Loader>,
+    /// The file being waited for.
+    pending: Option<Pending>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    index: usize,
+    since: Instant,
+    /// Whether the wait has been long enough to be worth mentioning.
+    announced: bool,
+    /// Which way to carry on if the file turns out to be unreadable.
+    forward: Option<bool>,
 }
 
 struct Slides {
@@ -218,6 +234,8 @@ impl App {
             slides: None,
             fullscreen: false,
             ui_scale: 1,
+            loader: None,
+            pending: None,
         }
     }
 
@@ -415,7 +433,8 @@ impl App {
         let found = self.browser.collect();
         let grabbed = self.run_grab();
         let slid = self.next_slide();
-        found || grabbed || slid
+        let loaded = self.collect_load();
+        found || grabbed || slid || loaded
     }
 
     fn next_slide(&mut self) -> bool {
@@ -441,7 +460,10 @@ impl App {
 
     /// Whether [`App::tick`] still has work to wait for.
     pub fn busy(&self) -> bool {
-        self.browser.busy() || self.grab.is_some() || self.slides.is_some()
+        self.browser.busy()
+            || self.pending.is_some()
+            || self.grab.is_some()
+            || self.slides.is_some()
     }
 
     pub fn render(&mut self, window: Window, w: u32, h: u32) -> Canvas {
@@ -504,15 +526,70 @@ impl App {
         self.status = [msg.into(), String::new()];
     }
 
-    /// Make file `i` of the list current and display it.
+    /// Decode on background threads and read neighbouring files ahead.
+    pub fn background_loading(&mut self) {
+        self.loader = Some(Loader::new());
+    }
+
+    /// The name of the file being decoded, if the user is waiting for one.
+    pub(crate) fn loading(&self) -> Option<String> {
+        let p = self.pending.filter(|p| p.announced)?;
+        self.files.get(p.index).map(|f| file_name(f))
+    }
+
+    /// Make file `i` of the list current and display it. With background
+    /// loading this may only start the work; `false` means it cannot be shown.
     pub(crate) fn select(&mut self, i: usize) -> bool {
+        self.go_to(i, None)
+    }
+
+    fn go_to(&mut self, i: usize, forward: Option<bool>) -> bool {
         let Some(path) = self.files.get(i).cloned() else {
             return false;
         };
-        let loaded = match xv_core::load(&path) {
+        self.pending = None;
+        let Some(loader) = &self.loader else {
+            let outcome = xv_core::load(&path)
+                .map(Arc::new)
+                .map_err(|e| e.to_string());
+            return self.arrive(i, outcome);
+        };
+        // The wanted file first, then what is likely to be wanted next.
+        let ahead: [isize; 4] = if forward == Some(false) {
+            [0, -1, -2, 1]
+        } else {
+            [0, 1, 2, -1]
+        };
+        loader.want(
+            ahead
+                .iter()
+                .filter_map(|&by| self.files.get(i.checked_add_signed(by)?).cloned()),
+        );
+        match loader.get(&path) {
+            Some(outcome) => self.arrive(i, outcome),
+            None => {
+                self.pending = Some(Pending {
+                    index: i,
+                    since: Instant::now(),
+                    announced: false,
+                    forward,
+                });
+                self.controls.reveal(i);
+                self.say(format!("Loading {}...", file_name(&path)));
+                true
+            }
+        }
+    }
+
+    /// Show what was decoded for file `i`, or say why not.
+    fn arrive(&mut self, i: usize, outcome: Outcome) -> bool {
+        let loaded = match outcome {
             Ok(l) => l,
             Err(e) => {
-                self.say(format!("Couldn't load '{}': {e}", file_name(&path)));
+                self.say(format!(
+                    "Couldn't load '{}': {e}",
+                    file_name(&self.files[i])
+                ));
                 return false;
             }
         };
@@ -522,11 +599,41 @@ impl App {
             self.mode8 = false;
             self.adjust = Adjust::default();
         }
-        self.present(loaded);
+        self.present(&loaded);
         true
     }
 
-    fn present(&mut self, loaded: xv_core::Loaded) {
+    /// Show the awaited file once it is ready.
+    fn collect_load(&mut self) -> bool {
+        let Some(p) = self.pending else {
+            return false;
+        };
+        let Some(path) = self.files.get(p.index) else {
+            self.pending = None;
+            return false;
+        };
+        let Some(outcome) = self.loader.as_ref().and_then(|l| l.get(path)) else {
+            if !p.announced && p.since.elapsed() > Duration::from_millis(200) {
+                self.pending = Some(Pending {
+                    announced: true,
+                    ..p
+                });
+                return true;
+            }
+            return false;
+        };
+        self.pending = None;
+        if !self.arrive(p.index, outcome) {
+            if let Some(forward) = p.forward {
+                self.step_from(p.index, forward);
+            } else if self.picture.is_none() {
+                self.step_from(p.index, true);
+            }
+        }
+        true
+    }
+
+    fn present(&mut self, loaded: &xv_core::Loaded) {
         let (w, h) = (loaded.image.width(), loaded.image.height());
         self.say(format!(
             "{} {w}x{h} ({} bytes)",
@@ -542,7 +649,7 @@ impl App {
                 page: loaded.page,
                 pages: loaded.pages,
             },
-            image: loaded.image,
+            image: loaded.image.clone(),
             before_algorithms: None,
             before_crop: None,
         });
@@ -558,8 +665,9 @@ impl App {
     /// Show a picture that came from somewhere other than a file.
     pub(crate) fn show_unsaved(&mut self, image: Image, what: &'static str) {
         self.current = None;
-        self.present(xv_core::Loaded {
-            image,
+        self.pending = None;
+        self.present(&xv_core::Loaded {
+            image: Arc::new(image),
             format: what,
             greyscale: false,
             file_size: 0,
@@ -580,7 +688,7 @@ impl App {
         match xv_core::load_page(&self.files[i], want as u32) {
             Ok(l) => {
                 let pages = l.pages;
-                self.present(l);
+                self.present(&l);
                 self.say(format!("Page {} of {pages}", want + 1));
             }
             Err(e) => self.say(format!("Couldn't load page {}: {e}", want + 1)),
@@ -592,7 +700,7 @@ impl App {
         if let Some(p) = &mut self.picture {
             let new = f(&p.image);
             let resized = (new.width(), new.height()) != (p.image.width(), p.image.height());
-            let old = std::mem::replace(&mut p.image, new);
+            let old = std::mem::replace(&mut p.image, Arc::new(new));
             p.before_algorithms.get_or_insert(old);
             if resized {
                 self.view.selection = None;
@@ -663,9 +771,10 @@ impl App {
     /// Apply a geometric change to the picture and its undo copies alike.
     fn transform(&mut self, f: impl Fn(&Image) -> Image) {
         if let Some(p) = &mut self.picture {
-            p.image = f(&p.image);
-            p.before_algorithms = p.before_algorithms.as_ref().map(&f);
-            p.before_crop = p.before_crop.as_ref().map(&f);
+            let g = |i: &Arc<Image>| Arc::new(f(i));
+            p.image = Arc::new(f(&p.image));
+            p.before_algorithms = p.before_algorithms.as_ref().map(g);
+            p.before_crop = p.before_crop.as_ref().map(g);
             self.view.selection = None;
             self.view.zoom = None;
             self.changed();
@@ -677,12 +786,15 @@ impl App {
         let Some(cropped) = ops::crop(&p.image, r) else {
             return;
         };
-        if cropped == p.image {
+        if cropped == *p.image {
             return;
         }
-        let old = std::mem::replace(&mut p.image, cropped);
+        let old = std::mem::replace(&mut p.image, Arc::new(cropped));
         p.before_crop.get_or_insert(old);
-        p.before_algorithms = p.before_algorithms.as_ref().and_then(|i| ops::crop(i, r));
+        p.before_algorithms = p
+            .before_algorithms
+            .as_ref()
+            .and_then(|i| ops::crop(i, r).map(Arc::new));
         let (w, h) = (p.image.width(), p.image.height());
         self.view.selection = None;
         self.view.zoom = None;
@@ -709,22 +821,30 @@ impl App {
     }
 
     fn step(&mut self, forward: bool) {
-        let len = self.files.len();
-        let Some(start) = self.current.or(if len > 0 { Some(len - 1) } else { None }) else {
-            return;
-        };
-        // Skip files that fail to load, but stop at the ends of the list.
+        // Repeated presses move on from the file being waited for.
+        let from = self.pending.map(|p| p.index).or(self.current);
+        match from {
+            Some(i) => self.step_from(i, forward),
+            None if forward && !self.files.is_empty() && !self.go_to(0, Some(true)) => {
+                self.step_from(0, true);
+            }
+            None => {}
+        }
+    }
+
+    /// Show the next readable file, stopping at the ends of the list.
+    fn step_from(&mut self, start: usize, forward: bool) {
         let mut i = start;
         loop {
-            let next = match forward {
-                true if self.current.is_none() && i == len - 1 => 0,
-                true => i + 1,
-                false => match i.checked_sub(1) {
+            let next = if forward {
+                i + 1
+            } else {
+                match i.checked_sub(1) {
                     Some(n) => n,
                     None => break,
-                },
+                }
             };
-            if next >= len || self.select(next) {
+            if next >= self.files.len() || self.go_to(next, Some(forward)) {
                 break;
             }
             i = next;
@@ -871,7 +991,7 @@ impl App {
                 if let Some(p) = &mut self.picture {
                     let area = area.unwrap_or_else(|| p.image.bounds());
                     let out = ops::apply(&p.image, alg, area);
-                    let old = std::mem::replace(&mut p.image, out);
+                    let old = std::mem::replace(&mut p.image, Arc::new(out));
                     p.before_algorithms.get_or_insert(old);
                     self.changed();
                     self.say(format!("{alg:?} done."));
@@ -1053,7 +1173,11 @@ impl App {
                 return;
             }
         }
+        if let Some(loader) = &self.loader {
+            loader.forget(&self.files[i]);
+        }
         self.files.remove(i);
+        self.pending = None;
         self.current = None;
         self.picture = None;
         self.view.selection = None;

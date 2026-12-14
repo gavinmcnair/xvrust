@@ -45,7 +45,7 @@ pub(crate) struct View {
 static STARTUP: LazyLock<Option<Image>> = LazyLock::new(|| {
     xv_core::load_bytes(include_bytes!("../assets/xv-original/startup.ppm"), "")
         .ok()
-        .map(|l| l.image)
+        .map(|l| (*l.image).clone())
 });
 
 const GOLD: u32 = 0xF8B878;
@@ -100,6 +100,9 @@ impl App {
         let (w, h) = (c.width(), c.height());
         if self.picture.is_none() {
             draw_startup(c);
+            if let Some(name) = self.loading() {
+                badge(c, &format!("Loading {name}..."), self.ui_scale as i32);
+            }
             return;
         }
         let at = self.placement(w as u32, h as u32);
@@ -116,7 +119,9 @@ impl App {
             }
         }
         self.draw_selection(c, at);
-        if let Some(z) = self.view.zoom {
+        if let Some(name) = self.loading() {
+            badge(c, &format!("Loading {name}..."), self.ui_scale as i32);
+        } else if let Some(z) = self.view.zoom {
             let text = format!("{:.0}%", z.scale * 100.0);
             badge(c, &text, self.ui_scale as i32);
         }

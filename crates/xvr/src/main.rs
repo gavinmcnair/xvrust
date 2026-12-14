@@ -478,7 +478,7 @@ impl ApplicationHandler for Shell {
             self.sync(el);
         }
         el.set_control_flow(if self.app.busy() {
-            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50))
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(10))
         } else {
             ControlFlow::Wait
         });
@@ -510,6 +510,7 @@ fn main() -> Result<()> {
         shuffle(&mut files);
     }
     let mut app = App::new(files);
+    app.background_loading();
     if let Some(seconds) = args.wait {
         app.slideshow(Duration::from_secs(seconds.into()), args.wrap);
     }

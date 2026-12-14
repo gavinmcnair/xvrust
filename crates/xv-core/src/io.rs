@@ -3,6 +3,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 use image::{DynamicImage, ImageFormat};
 
@@ -36,7 +37,8 @@ pub enum Error {
 /// A decoded file plus what the info window wants to know about it.
 #[derive(Debug)]
 pub struct Loaded {
-    pub image: Image,
+    /// Shared, so a cached decode costs nothing to show again.
+    pub image: Arc<Image>,
     pub format: &'static str,
     pub greyscale: bool,
     pub file_size: u64,
@@ -88,11 +90,11 @@ pub fn load_bytes(data: &[u8], extension: &str) -> Result<Loaded, Error> {
 fn from_bytes(data: &[u8], extension: &str, page: u32) -> Result<Loaded, Error> {
     let (d, pages) = formats::decode(data, extension, page)?;
     Ok(Loaded {
-        image: Image {
+        image: Arc::new(Image {
             width: d.width,
             height: d.height,
             pixels: d.pixels,
-        },
+        }),
         format: d.format,
         greyscale: d.greyscale,
         file_size: data.len() as u64,
