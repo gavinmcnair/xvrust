@@ -10,13 +10,18 @@ override it with `--scale 1` to `--scale 4`.
 
 Right-click the image (or press `?`) for the controls window.
 
+## Documentation
+
+- [User guide](docs/user-guide.md): options, windows, mouse and keys
+- [Developer notes](docs/development.md): how it is built and checked
+
 ## Layout
 
 | Crate | Contents |
 |---|---|
 | `crates/xv-core` | decoding, encoding, pixel operations |
 | `crates/xv-ui`   | every window and widget, drawn in software; no window-system code |
-| `crates/xvr`     | the Wayland shell (`winit` + `softbuffer`) |
+| `crates/xvr`     | the Wayland shell (`winit`; `softbuffer` or `wgpu`) |
 
 `unsafe` is forbidden in all three, integer overflow checks stay on in release
 builds, and decoders are memory-safe Rust with size limits.
